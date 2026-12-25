@@ -5,7 +5,8 @@ import pytest
 import requests
 import urllib3
 
-from degiro_connector.quotecast.models.chart import Chart, ChartRequest, Interval
+from degiro_connector.quotecast.api import API as QuotecastAPI
+from degiro_connector.quotecast.models.chart import ChartRequest, Interval
 from degiro_connector.quotecast.tools.ticker_fetcher import TickerFetcher
 
 # SETUP LOGGING
@@ -14,18 +15,26 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 # SETUP FIXTURES
-@pytest.mark.quotecast
 @pytest.fixture(scope="module")
 def logger() -> logging.Logger:
     return TickerFetcher.build_logger()
 
-@pytest.mark.quotecast
+
+@pytest.fixture(scope="module")
+def quotecast(user_token) -> QuotecastAPI:
+    return QuotecastAPI(user_token=user_token)
+
+
+@pytest.fixture(scope="module")
+def quotecast_session_id(user_token) -> str | None:
+    return TickerFetcher.get_session_id(user_token=user_token)
+
+
 @pytest.fixture(scope="module")
 def session() -> requests.Session:
     return TickerFetcher.build_session()
 
 
-@pytest.mark.quotecast
 @pytest.fixture(scope="module")
 def stock_request() -> ChartRequest:
     chart_request = ChartRequest(

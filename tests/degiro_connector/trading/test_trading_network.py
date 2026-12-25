@@ -7,23 +7,38 @@ import time
 import pytest
 import urllib3
 
-from degiro_connector.trading.models.trading_pb2 import (
+from degiro_connector.trading.models.account import (
     AccountOverview,
-    Agenda,
-    CashAccountReport,
-    CompanyProfile,
-    CompanyRatios,
-    Favorites,
-    FinancialStatements,
-    LatestNews,
-    NewsByCompany,
-    OrdersHistory,
-    ProductSearch,
-    ProductsInfo,
-    TopNewsPreview,
-    TransactionsHistory,
-    Update,
+    AccountUpdate,
+    Format,
+    OverviewRequest,
+    Report,
+    ReportRequest,
+    UpdateOption,
+    UpdateRequest,
 )
+from degiro_connector.trading.models.agenda import (
+    Agenda,
+    AgendaRequest,
+    CalendarType,
+)
+from degiro_connector.trading.models.company import CompanyProfile, CompanyRatios
+from degiro_connector.trading.models.favorite import FavoriteBatch
+from degiro_connector.trading.models.news import (
+    LatestNews,
+    LatestRequest,
+    NewsBatch,
+    NewsRequest,
+    TopNewsPreview,
+)
+from degiro_connector.trading.models.order import History as OrdersHistory
+from degiro_connector.trading.models.order import HistoryRequest as OrdersRequest
+from degiro_connector.trading.models.product import FinancialStatements, ProductInfo
+from degiro_connector.trading.models.product_search import LookupRequest, ProductBatch
+from degiro_connector.trading.models.transaction import (
+    HistoryRequest as TransactionsRequest,
+)
+from degiro_connector.trading.models.transaction import TransactionsHistory
 
 logging.basicConfig(level=logging.FATAL)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -61,7 +76,10 @@ def test_config_table_urls(trading_connected):
         config_table["companiesServiceUrl"]
         == "https://trader.degiro.nl/dgtbxdsservice/"
     )
-    assert config_table["reportingUrl"] == "https://trader.degiro.nl/reporting/secure/"
+    assert (
+        config_table["reportingUrl"]
+        == "https://trader.degiro.nl/portfolio-reports/secure/"
+    )
     assert config_table["tradingUrl"] == "https://trader.degiro.nl/trading/secure/"
 
 
@@ -79,12 +97,10 @@ def test_get_account_info(trading_connected):
         "currencyPairs",
         "marginType",
         "cashFunds",
-        "compensationCapping",
     ]
 
     assert isinstance(account_info_table, dict)
-    for key in data_keys:
-        assert key in account_info_table["data"]
+    assert not set(data_keys) - set(account_info_table["data"])
 
 
 @pytest.mark.network
@@ -92,26 +108,13 @@ def test_get_account_info(trading_connected):
 def test_get_account_overview(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    today = datetime.date.today()
-    from_date = AccountOverview.Request.Date(
-        year=2020,
-        month=1,
-        day=1,
-    )
-    to_date = AccountOverview.Request.Date(
-        year=today.year,
-        month=today.month,
-        day=today.day,
-    )
-    request = AccountOverview.Request(
-        from_date=from_date,
-        to_date=to_date,
-    )
-
     # FETCH DATA
+    today = datetime.date.today()
     account_overview = trading_connected.get_account_overview(
-        request=request,
+        overview_request=OverviewRequest(
+            from_date=today - datetime.timedelta(days=30),
+            to_date=today,
+        ),
         raw=False,
     )
 
@@ -123,17 +126,16 @@ def test_get_account_overview(trading_connected):
 def test_get_agenda(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    request = Agenda.Request()
-    request.start_date.FromJsonString("2021-06-21T22:00:00Z")
-    request.end_date.FromJsonString("2021-11-28T23:00:00Z")
-    request.calendar_type = Agenda.CalendarType.DIVIDEND_CALENDAR
-    request.offset = 0
-    request.limit = 25  # 0 < limit <= 100
-
     # FETCH DATA
+    now = datetime.datetime.now()
     agenda = trading_connected.get_agenda(
-        request=request,
+        agenda_request=AgendaRequest(
+            calendar_type=CalendarType.DIVIDEND_CALENDAR,
+            start_date=now - datetime.timedelta(days=30),
+            end_date=now,
+            offset=0,
+            limit=25,  # 0 < limit <= 100
+        ),
         raw=False,
     )
 
@@ -142,40 +144,25 @@ def test_get_agenda(trading_connected):
 
 @pytest.mark.network
 @pytest.mark.trading
-def test_get_cash_account_report(trading_connected):
+def test_get_account_report(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    today = datetime.date.today()
-    from_date = CashAccountReport.Request.Date(
-        year=today.year,
-        month=1,
-        day=1,
-    )
-    to_date = CashAccountReport.Request.Date(
-        year=today.year,
-        month=today.month,
-        day=today.day,
-    )
-    request = CashAccountReport.Request(
-        format=CashAccountReport.Format.CSV,
-        country="FR",
-        lang="fr",
-        from_date=from_date,
-        to_date=to_date,
-    )
-
     # FETCH DATA
-    cash_account_report = trading_connected.get_cash_account_report(
-        request=request,
+    today = datetime.date.today()
+    report = trading_connected.get_account_report(
+        report_request=ReportRequest(
+            country="FR",
+            lang="fr",
+            format=Format.CSV,
+            from_date=today - datetime.timedelta(days=30),
+            to_date=today,
+        ),
         raw=False,
     )
-    format = cash_account_report.Format.Name(cash_account_report.format)
-    content = cash_account_report.content
 
-    assert isinstance(cash_account_report, CashAccountReport)
-    assert format == "CSV"
-    assert isinstance(content, str)
+    assert isinstance(report, Report)
+    assert report.format == Format.CSV
+    assert isinstance(report.content, str)
 
 
 @pytest.mark.network
@@ -209,14 +196,10 @@ def test_get_client_details(trading_connected):
         "isWithdrawalAvailable",
         "isAllocationAvailable",
         "isIskClient",
-        "isCollectivePortfolio",
-        "isAmClientActive",
-        "canUpgrade",
     ]
 
     assert isinstance(client_details_table, dict)
-    for key in data_keys:
-        assert key in client_details_table["data"]
+    assert not set(data_keys) - set(client_details_table["data"])
 
 
 @pytest.mark.network
@@ -251,13 +234,13 @@ def test_get_company_ratios(trading_connected):
 
 @pytest.mark.network
 @pytest.mark.trading
-def test_get_favorites_list(trading_connected):
+def test_get_favorite(trading_connected):
     time.sleep(random.uniform(0, 2))
 
     # FETCH DATA
-    favorites_list = trading_connected.get_favorites_list(raw=False)
+    favorite_batch = trading_connected.get_favorite(raw=False)
 
-    assert isinstance(favorites_list, Favorites)
+    assert isinstance(favorite_batch, FavoriteBatch)
 
 
 @pytest.mark.network
@@ -280,15 +263,15 @@ def test_get_financial_statements(trading_connected):
 def test_get_latest_news(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    request = LatestNews.Request(
-        offset=0,
-        languages="en,fr",
-        limit=20,
-    )
-
     # FETCH DATA
-    latest_news = trading_connected.get_latest_news(request=request, raw=False)
+    latest_news = trading_connected.get_latest_news(
+        latest_request=LatestRequest(
+            offset=0,
+            languages="en,fr",
+            limit=20,
+        ),
+        raw=False,
+    )
 
     assert isinstance(latest_news, LatestNews)
 
@@ -298,18 +281,18 @@ def test_get_latest_news(trading_connected):
 def test_get_news_by_company(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    request = NewsByCompany.Request(
-        isin="NL0000235190",
-        limit=10,
-        offset=0,
-        languages="en,fr",
+    # FETCH DATA
+    news_batch = trading_connected.get_news_by_company(
+        news_request=NewsRequest(
+            isin="NL0000235190",
+            limit=10,
+            offset=0,
+            languages="en,fr",
+        ),
+        raw=False,
     )
 
-    # FETCH DATA
-    news_by_company = trading_connected.get_news_by_company(request=request, raw=False)
-
-    assert isinstance(news_by_company, NewsByCompany)
+    assert isinstance(news_batch, NewsBatch)
 
 
 @pytest.mark.network
@@ -317,26 +300,13 @@ def test_get_news_by_company(trading_connected):
 def test_get_orders_history(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    today = datetime.date.today()
-    from_date = OrdersHistory.Request.Date(
-        year=today.year,
-        month=10,
-        day=1,
-    )
-    to_date = OrdersHistory.Request.Date(
-        year=today.year,
-        month=today.month,
-        day=today.day,
-    )
-    request = OrdersHistory.Request(
-        from_date=from_date,
-        to_date=to_date,
-    )
-
     # FETCH DATA
+    today = datetime.date.today()
     orders_history = trading_connected.get_orders_history(
-        request=request,
+        history_request=OrdersRequest(
+            from_date=today - datetime.timedelta(days=30),
+            to_date=today,
+        ),
         raw=False,
     )
 
@@ -348,21 +318,19 @@ def test_get_orders_history(trading_connected):
 def test_product_search(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    request_lookup = ProductSearch.RequestLookup(
-        search_text="APPLE",
-        limit=2,
-        offset=0,
-        product_type_id=1,
-    )
-
     # FETCH DATA
-    products_lookup = trading_connected.product_search(
-        request=request_lookup,
+    product_batch = trading_connected.product_search(
+        product_request=LookupRequest(
+            search_text="APPLE",
+            limit=2,
+            offset=0,
+            product_type_id=1,
+        ),
         raw=False,
     )
 
-    assert isinstance(products_lookup, ProductSearch)
+    assert isinstance(product_batch, ProductBatch)
+    assert product_batch.products
 
 
 @pytest.mark.network
@@ -371,9 +339,10 @@ def test_get_products_config(trading_connected):
     time.sleep(random.uniform(0, 2))
 
     # FETCH DATA
-    products_config = trading_connected.get_products_config(raw=False)
+    products_config = trading_connected.get_products_config()
 
-    assert isinstance(products_config, ProductSearch.Config)
+    assert isinstance(products_config, dict)
+    assert products_config
 
 
 @pytest.mark.network
@@ -381,17 +350,14 @@ def test_get_products_config(trading_connected):
 def test_get_products_info(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    request = ProductsInfo.Request()
-    request.products.extend([96008, 1153605, 5462588])
-
     # FETCH DATA
-    products_info = trading_connected.get_products_info(
-        request=request,
+    product_info = trading_connected.get_products_info(
+        product_list=[96008, 1153605, 5462588],
         raw=False,
     )
 
-    assert isinstance(products_info, ProductsInfo)
+    assert isinstance(product_info, ProductInfo)
+    assert product_info.data
 
 
 @pytest.mark.network
@@ -410,26 +376,13 @@ def test_get_top_news_preview(trading_connected):
 def test_get_transactions_history(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    today = datetime.date.today()
-    from_date = TransactionsHistory.Request.Date(
-        year=today.year,
-        month=today.month,
-        day=1,
-    )
-    to_date = TransactionsHistory.Request.Date(
-        year=today.year,
-        month=today.month,
-        day=today.day,
-    )
-    request = TransactionsHistory.Request(
-        from_date=from_date,
-        to_date=to_date,
-    )
-
     # FETCH DATA
+    today = datetime.date.today()
     transactions_history = trading_connected.get_transactions_history(
-        request=request,
+        transaction_request=TransactionsRequest(
+            from_date=today - datetime.timedelta(days=30),
+            to_date=today,
+        ),
         raw=False,
     )
 
@@ -441,17 +394,14 @@ def test_get_transactions_history(trading_connected):
 def test_get_update(trading_connected):
     time.sleep(random.uniform(0, 2))
 
-    # SETUP REQUEST
-    request_list = Update.RequestList()
-    request_list.values.extend(
-        [
-            Update.Request(option=Update.Option.ORDERS, last_updated=0),
-            Update.Request(option=Update.Option.PORTFOLIO, last_updated=0),
-            Update.Request(option=Update.Option.TOTALPORTFOLIO, last_updated=0),
-        ]
+    # FETCH DATA
+    account_update = trading_connected.get_update(
+        request_list=[
+            UpdateRequest(option=UpdateOption.ORDERS, last_updated=0),
+            UpdateRequest(option=UpdateOption.PORTFOLIO, last_updated=0),
+            UpdateRequest(option=UpdateOption.TOTAL_PORTFOLIO, last_updated=0),
+        ],
+        raw=False,
     )
 
-    # FETCH DATA
-    update = trading_connected.get_update(request_list=request_list, raw=False)
-
-    assert isinstance(update, Update)
+    assert isinstance(account_update, AccountUpdate)

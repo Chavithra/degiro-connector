@@ -362,8 +362,16 @@ In order to fetch data you need to establish a connection.
 You can use the following code to connect :
 
 ```python
-session_id = TickerFetcher.get_session_id(user_token=YOUR_USER_TOKEN)
+session = TickerFetcher.build_session()
+session_id = TickerFetcher.get_session_id(
+    user_token=YOUR_USER_TOKEN,
+    session=session,
+)
 ```
+
+Use this same `session` object in all the following calls (`subscribe`, `fetch_ticker`).
+
+Degiro's API runs on several servers and a `session_id` is only known by the server which created it. Without a shared `session`, a call may reach another server and fail with the error : `A new "session_id" is required.`
 
 ## 2.8. Is there a timeout ?
 
@@ -447,6 +455,7 @@ Once you have built this Request object you can send it to Degiro's API like thi
 TickerFetcher.subscribe(
     ticker_request=ticker_request,
     session_id=session_id,
+    session=session,
 )
 ```
 
@@ -501,6 +510,7 @@ ticker_request = TickerRequest(
 TickerFetcher.subscribe(
     ticker_request=ticker_request,
     session_id=session_id,
+    session=session,
 )
 ```
 
@@ -510,11 +520,9 @@ For more comprehensive examples :
 
 ## 2.11. How to fetch the data ?
 
-You can use the following code :
+Once you have subscribed to a data-stream, use the same `session` and `session_id` to fetch the data :
 ```python
-session_id = TickerFetcher.get_session_id(user_token=user_token)
 logger = TickerFetcher.build_logger()
-session = TickerFetcher.build_session()
 ticker = TickerFetcher.fetch_ticker(
     session_id=session_id,
     session=session,
@@ -1382,7 +1390,6 @@ The ClientDetails table contains information about the current Degiro Account.
 |isWithdrawalAvailable|bool|
 |isAllocationAvailable|bool|
 |isIskClient|bool|
-|isCollectivePortfolio|bool|
 |isAmClientActive|bool|
 |canUpgrade|bool|
 
@@ -1411,7 +1418,6 @@ The AccountInfo table contains the following information about currencies.
 |currencyPairs|dict|
 |marginType|str|
 |cashFunds|dict|
-|compensationCapping|float|-|
 
 Here is how to get this table :
 

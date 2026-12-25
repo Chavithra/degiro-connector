@@ -1,71 +1,66 @@
-# IMPORTATIONS STANDARD
-import datetime
-import logging
-import random
-import time
+import json
 
 import pytest
-import urllib3
+import requests
 
-from degiro_connector.trading.models.trading_pb2 import (
+from degiro_connector.trading.models.order import (
+    Action,
+    CheckingResponse,
     Order,
+    OrderType,
+    TimeType,
 )
 
-logging.basicConfig(level=logging.FATAL)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-
-# TESTS FEATURES
-@pytest.mark.trading
-def test_check_order(mocker, trading):
-    # SETUP ORDER
-    order = Order(
-        action=Order.Action.BUY,
-        order_type=Order.OrderType.LIMIT,
+def build_order(**kwargs) -> Order:
+    return Order(
+        buy_sell=Action.BUY,
+        order_type=OrderType.LIMIT,
         price=10,
         product_id=71981,
         size=1,
-        time_type=Order.TimeType.GOOD_TILL_DAY,
+        time_type=TimeType.GOOD_TILL_DAY,
+        **kwargs,
     )
 
+
+ORDER_PAYLOAD = {
+    "buySell": "BUY",
+    "orderType": 0,
+    "price": 10.0,
+    "productId": 71981,
+    "size": 1.0,
+    "timeType": 1,
+}
+
+
+@pytest.mark.trading
+def test_check_order(mocker, trading):
     # MOCK
-    mocker.patch(
-        "degiro_connector.trading.actions.action_check_order.ActionCheckOrder.connection_storage",
-        mocker.Mock(session_id="MOCKING-SESSION"),
-    )
-
-    mock_response_raw = mocker.Mock()
-    mock_response_raw.json.return_value = {
+    content = {
         "data": {
             "confirmationId": "MOCKING-CONFIRMATION-ID",
-            "free_space_new": 1.23,
-            "transactionFees": [
-                {"id": "3", "amount": 1.23, "currency": "EUR"},
-                {"id": "2", "amount": 1.23, "currency": "USD"},
-            ],
-            "transactionOppositeFees": [
-                {"id": "3", "amount": 1.23, "currency": "EUR"},
-                {"id": "2", "amount": 1.23, "currency": "USD"},
-            ],
-            "transactionAutoFxSurcharges": [
-                {"id": "2", "amount": 1.23, "currency": "EUR"},
-                {"id": "T", "amount": 1.23, "currency": "EUR"},
-            ],
-            "transactionAutoFxOppositeSurcharges": [
-                {"id": "2", "amount": 1.23, "currency": "EUR"},
-                {"id": "T", "amount": -1.23, "currency": "EUR"},
-            ],
-            "autoFxConversionRate": 1.23,
+            "freeSpaceNew": 1.23,
+            "transactionFees": [{"id": 3, "amount": 1.23, "currency": "EUR"}],
         }
     }
-    mocker.patch(
-        "degiro_connector.trading.actions.action_check_order.requests.Session.send",
-        return_value=mock_response_raw,
-    )
+    response = requests.Response()
+    response.status_code = 200
+    response._content = json.dumps(content).encode()
+    send = mocker.patch.object(requests.Session, "send", return_value=response)
+    trading.connection_storage.session_id = "MOCKING-SESSION"
 
     # FETCH DATA
-    checking_response = trading.check_order(order=order)
+    checking_response = trading.check_order(order=build_order())
+
+    # CHECK REQUEST
+    request = send.call_args.args[0]
+    assert request.method == "POST"
+    assert "/checkOrder;jsessionid=MOCKING-SESSION" in request.url
+    assert json.loads(request.body) == ORDER_PAYLOAD
 
     # CHECK DATA
-    assert isinstance(checking_response, Order.CheckingResponse)
-    assert isinstance(checking_response.confirmation_id, str)
+    assert isinstance(checking_response, CheckingResponse)
+    assert checking_response.confirmation_id == "MOCKING-CONFIRMATION-ID"
+    assert checking_response.free_space_new == 1.23
+    assert checking_response.transaction_fees == content["data"]["transactionFees"]

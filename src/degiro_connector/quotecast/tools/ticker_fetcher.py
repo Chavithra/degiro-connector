@@ -212,7 +212,7 @@ class TickerFetcher:
                         request_type="subscription",
                         request_map={
                             "360017018" : [MetricType.LastDate, MetricType.LastPrice],
-                            "AAPL.BATS,E" : [MetricType.LastPrice, MetricType.LastVolume],
+                            "AAPL.BATS,E": [MetricType.LastPrice, MetricType.LastVolume],
                             "360015751" : [MetricType.LastPrice, MetricType.LastVolume],
                         },
                     )

@@ -18,8 +18,6 @@ def test_fixture_quotecast(quotecast):
 
 @pytest.mark.quotecast
 @pytest.mark.network
-def test_fixture_quotecast_connected(quotecast_connected):
-    session_id = quotecast_connected.connection_storage.session_id
-
-    assert isinstance(session_id, str)
-    assert len(session_id) == 36
+def test_fixture_quotecast_session_id(quotecast_session_id):
+    assert isinstance(quotecast_session_id, str)
+    assert len(quotecast_session_id) == 36

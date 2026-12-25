@@ -1,6 +1,10 @@
 import logging
 
-from degiro_connector.core.exceptions import CaptchaRequiredError, DeGiroConnectionError, MaintenanceError
+from degiro_connector.core.exceptions import (
+    CaptchaRequiredError,
+    DeGiroConnectionError,
+    MaintenanceError,
+)
 from html.parser import HTMLParser
 import pyotp
 import requests
@@ -120,18 +124,25 @@ class ActionConnect(AbstractAction):
         if login_error:
             if login_error.captcha_required:
                 raise CaptchaRequiredError(
-                    "Captcha required. Login to DEGIRO via the browser and solve the captcha.",
+                    "Captcha required. "
+                    "Login to DEGIRO via the browser and solve the captcha.",
                     login_error,
                 )
 
             if login_error.status == 6:
-                raise DeGiroConnectionError('2FA is enabled, please provide the "totp_secret".', login_error)
+                raise DeGiroConnectionError(
+                    '2FA is enabled, please provide the "totp_secret".', login_error
+                )
 
             if login_error.status == 12:
-                raise DeGiroConnectionError('Open the DEGIRO app. To verify your login attempt, open the DEGIRO app and tap \'Yes\' to approve it".', login_error)
+                raise DeGiroConnectionError(
+                    "Open the DEGIRO app. To verify your login attempt, "
+                    "open the DEGIRO app and tap 'Yes' to approve it\".",
+                    login_error,
+                )
 
             if login_error.status == 405:
-                raise MaintenanceError('Scheduled Maintenance.', login_error)
+                raise MaintenanceError("Scheduled Maintenance.", login_error)
 
         if login_sucess is None:
             raise DeGiroConnectionError("No session id returned.", login_error)
@@ -162,14 +173,18 @@ class ActionConnect(AbstractAction):
         response = requests.get(
             "https://trader.degiro.nl/login",
             headers={
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-            }
+                "Accept": "text/html,application/xhtml+xml,"
+                "application/xml;q=0.9,*/*;q=0.8",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            },
         )
         parser = UnderConstContentParser()
         parser.feed(response.text)
         text_content = " ".join(parser.content)
-        return LoginError(error=text_content, status=405, status_text="Scheduled maintenance")
+        return LoginError(
+            error=text_content, status=405, status_text="Scheduled maintenance"
+        )
+
 
 class UnderConstContentParser(HTMLParser):
     def __init__(self):

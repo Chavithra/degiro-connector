@@ -7,9 +7,13 @@ from orjson import loads
 
 from degiro_connector.core.constants import urls
 from degiro_connector.trading.models.credentials import Credentials
-from degiro_connector.trading.models.securities_lending import SecuritiesLendingReportSnapshot
+from degiro_connector.trading.models.securities_lending import (
+    SecuritiesLendingReportSnapshot,
+)
 from degiro_connector.core.abstracts.abstract_action import AbstractAction
-from degiro_connector.trading.actions.action_get_securities_lending_report_date import ActionGetSecuritiesLendingReportDate
+from degiro_connector.trading.actions.action_get_securities_lending_report_date import (
+    ActionGetSecuritiesLendingReportDate,
+)
 
 # Date format constant for API compatibility
 DATE_FORMAT = "%Y-%m-%d"
@@ -19,25 +23,28 @@ class ActionGetSecuritiesLendingReportSnapshot(AbstractAction):
 
     @staticmethod
     def build_model(response: requests.Response) -> SecuritiesLendingReportSnapshot:
-        model = SecuritiesLendingReportSnapshot.model_validate_json(json_data=response.text)
+        model = SecuritiesLendingReportSnapshot.model_validate_json(
+            json_data=response.text
+        )
 
         return model
 
     @staticmethod
     def build_params_map(date: Date | str | None = None) -> dict:
         """Build params map with date parameter.
-        
+
         Args:
             date: Date object or string in YYYY-MM-DD format. If None, date is omitted.
                 String dates are validated to ensure they match YYYY-MM-DD format.
                 Invalid string formats will raise ValueError.
-        
+
         Returns:
             dict: Parameters map with date formatted as YYYY-MM-DD string.
-        
+
         Raises:
             TypeError: If date is not a date object or string.
-            ValueError: If date is a string that doesn't match YYYY-MM-DD format or is not a valid date.
+            ValueError: If date is a string that doesn't match YYYY-MM-DD format
+                or is not a valid date.
         """
         params_map = {}
         if date is not None:
@@ -49,9 +56,10 @@ class ActionGetSecuritiesLendingReportSnapshot(AbstractAction):
                 date_str = date
                 if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
                     raise ValueError(
-                        f"Invalid date format: '{date_str}'. Expected YYYY-MM-DD format (e.g., '2024-01-15')"
+                        f"Invalid date format: '{date_str}'. "
+                        "Expected YYYY-MM-DD format (e.g., '2024-01-15')"
                     )
-                # Validate that it's actually a valid date (catches cases like 2025-13-45)
+                # Validate that it's a real date (catches cases like 2025-13-45)
                 try:
                     Date.fromisoformat(date_str)
                 except ValueError as e:
@@ -68,7 +76,7 @@ class ActionGetSecuritiesLendingReportSnapshot(AbstractAction):
 
     def _fetch_default_date(self) -> str | None:
         """Fetch the default date from get_securities_lending_report_date.
-        
+
         Returns:
             str | None: The date string if successful, None otherwise.
         """
@@ -79,20 +87,21 @@ class ActionGetSecuritiesLendingReportSnapshot(AbstractAction):
             session_storage=self.session_storage,
         )
         date_result = date_action.call(raw=False)
-        
+
         if date_result is None:
             # Check connection state to provide context
             session_id = self.connection_storage.session_id
             has_session = session_id is not None and session_id != ""
             connection_status = "connected" if has_session else "not connected"
-            
+
             self.logger.error(
                 "Failed to fetch securities lending report date. "
                 f"Connection status: {connection_status}. "
-                "Check logs above for detailed error information (HTTP status, response body, etc.)"
+                "Check logs above for detailed error information "
+                "(HTTP status, response body, etc.)"
             )
             return None
-        
+
         # Extract date from the response
         if isinstance(date_result, dict):
             # When raw=True, date is still a string in the dict
@@ -100,11 +109,13 @@ class ActionGetSecuritiesLendingReportSnapshot(AbstractAction):
         else:
             # When raw=False, date is a date object from the model
             date_value = date_result.data.date
-        
+
         if date_value is None:
-            self.logger.error("Date not found in securities lending report date response")
+            self.logger.error(
+                "Date not found in securities lending report date response"
+            )
             return None
-        
+
         # Convert date object to YYYY-MM-DD string format if needed
         if isinstance(date_value, Date):
             return date_value.strftime(DATE_FORMAT)
@@ -176,4 +187,3 @@ class ActionGetSecuritiesLendingReportSnapshot(AbstractAction):
             raw=raw,
             session=self.session_storage.session,
         )
-

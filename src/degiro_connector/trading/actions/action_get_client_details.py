@@ -34,7 +34,7 @@ class ActionGetClientDetails(AbstractAction):
             response_raw = session.send(prepped)
             response_raw.raise_for_status()
             response_dict = response_raw.json()
-        except requests.HTTPError as e:
+        except requests.HTTPError:
             status_code = getattr(response_raw, "status_code", "No status_code found.")
             text = getattr(response_raw, "text", "No text found.")
             logger.fatal(status_code)

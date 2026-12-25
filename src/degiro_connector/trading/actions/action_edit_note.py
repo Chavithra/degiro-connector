@@ -5,7 +5,11 @@ import requests
 from degiro_connector.core.constants import urls
 from degiro_connector.core.abstracts.abstract_action import AbstractAction
 from degiro_connector.trading.models.credentials import Credentials
-from degiro_connector.trading.models.note import NoteEditRequest, NoteEditResponse, NoteItem
+from degiro_connector.trading.models.note import (
+    NoteEditRequest,
+    NoteEditResponse,
+    NoteItem,
+)
 
 
 class ActionEditNote(AbstractAction):
@@ -73,7 +77,9 @@ class ActionEditNote(AbstractAction):
         try:
             response = session.send(prepped)
             response.raise_for_status()
-            modified_note = NoteEditResponse.model_validate_json(json_data=response.text).data
+            modified_note = NoteEditResponse.model_validate_json(
+                json_data=response.text
+            ).data
         except requests.HTTPError as e:
             logger.fatal(e)
             if isinstance(e.response, requests.Response):

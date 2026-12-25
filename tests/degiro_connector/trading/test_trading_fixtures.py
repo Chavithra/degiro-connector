@@ -1,5 +1,6 @@
 # IMPORTATIONS STANDARD
 import logging
+import re
 
 import pytest
 import urllib3
@@ -22,4 +23,5 @@ def test_fixture_trading_connected(trading_connected):
     session_id = trading_connected.connection_storage.session_id
 
     assert isinstance(session_id, str)
-    assert len(session_id) == 45
+    # The suffix is the name of the server: its length varies
+    assert re.fullmatch(r"[0-9A-F]{32}\..+", session_id)

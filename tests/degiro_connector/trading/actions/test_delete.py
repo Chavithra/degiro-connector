@@ -1,39 +1,23 @@
-# IMPORTATIONS STANDARD
-import datetime
-import logging
-import random
-import time
-
 import pytest
-import urllib3
-
-from degiro_connector.trading.models.trading_pb2 import (
-    Order,
-)
-
-logging.basicConfig(level=logging.FATAL)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import requests
 
 
-# TESTS FEATURES
 @pytest.mark.trading
 def test_delete_order(mocker, trading):
     # MOCK
-    mock_order_id = "MOCKING-ORDER-ID"
-    mocker.patch(
-        "degiro_connector.trading.actions.action_delete_order.ActionDeleteOrder.connection_storage",
-        mocker.Mock(session_id="MOCKING-SESSION"),
-    )
-
-    mock_response_raw = mocker.Mock()
-    mock_response_raw.status_code = 200
-    mocker.patch(
-        "degiro_connector.trading.actions.action_delete_order.requests.Session.send",
-        return_value=mock_response_raw,
-    )
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b""
+    send = mocker.patch.object(requests.Session, "send", return_value=response)
+    trading.connection_storage.session_id = "MOCKING-SESSION"
 
     # FETCH DATA
-    response = trading.delete_order(order_id=mock_order_id)
+    result = trading.delete_order(order_id="MOCKING-ORDER-ID")
+
+    # CHECK REQUEST
+    request = send.call_args.args[0]
+    assert request.method == "DELETE"
+    assert "/order/MOCKING-ORDER-ID;jsessionid=MOCKING-SESSION" in request.url
 
     # CHECK DATA
-    assert response is True
+    assert result is True

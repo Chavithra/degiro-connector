@@ -2,11 +2,12 @@ import logging
 import random
 import time
 
+import polars as pl
 import pytest
 import urllib3
 
 from degiro_connector.core.models.model_connection import ModelConnection
-from degiro_connector.quotecast.tools.chart_fetcher import ChartFetcher
+from degiro_connector.quotecast.tools.chart_fetcher import ChartFetcher, SeriesFormatter
 from degiro_connector.quotecast.models.ticker import TickerRequest
 from degiro_connector.quotecast.tools.ticker_fetcher import TickerFetcher
 from degiro_connector.quotecast.tools.ticker_to_df import TickerToDF
@@ -30,7 +31,7 @@ def test_chart(stock_request, user_token):
 
     # FETCH DATA
     chart = chart_fetcher.get_chart(
-        request=stock_request,
+        chart_request=stock_request,
         raw=True,
     )
 
@@ -80,48 +81,46 @@ def test_chart(stock_request, user_token):
         "windowTrend",
     ]
 
-    series_0_data_keys = list(chart["series"][0]["data"].keys())
+    # The API may add new fields: only check that none is missing
+    missing_keys = set(b_series_0_data_keys) - set(chart["series"][0]["data"])
 
-    assert b_series_0_data_keys == series_0_data_keys
+    assert not missing_keys
     assert chart["requestid"] == "1"
-    assert chart["resolution"] == "PT1M"
+    assert chart["resolution"] == stock_request.resolution.value
     assert chart["series"][0]["data"]["quality"] == "REALTIME"
     assert chart["series"][0]["data"]["issueId"] == 360148977
 
 
 @pytest.mark.quotecast
 @pytest.mark.network
-def test_format_chart(quotecast_connected, stock_request):
+def test_format_chart(stock_request, user_token):
     time.sleep(random.uniform(0, 2))
 
+    chart_request = stock_request.model_copy(
+        update={"series": ["price:issueid:360148977"]},
+    )
+
     # FETCH DATA
-    chart = quotecast_connected.get_chart(
-        request=stock_request,
+    chart = ChartFetcher(user_token=user_token).get_chart(
+        chart_request=chart_request,
         raw=False,
     )
 
-    # ChartHelper.format_chart(chart=chart, copy=False)
-    # chart1 = chart.series[1]
-    # chart1_df = ChartHelper.serie_to_df(serie=chart1)
+    assert chart is not None
 
-    assert len(chart1_df) == len(chart1.data)
+    series = chart.series[0]
+    df = SeriesFormatter.format(series=series)
 
-    for index, row in chart1_df.iterrows():
-        assert row.price == chart1.data[index][1]
+    assert df.columns == ["timestamp", "price"]
+    assert df["price"].to_list() == [row[1] for row in series.data]
 
 
 @pytest.mark.quotecast
 @pytest.mark.network
-def test_quotecast(user_token):
+def test_quotecast(session, user_token):
     time.sleep(random.uniform(0, 2))
 
     ticker_to_df = TickerToDF()
-    product_list = [
-        "AAPL.BATS,E",  # Apple 
-        "360017018",    # Air Liquide
-        "360114899",    # AIRBUS
-        "365019496",    # Alstom
-    ]
     ticker_request = TickerRequest(
         request_type="subscription",
         request_map={
@@ -140,18 +139,25 @@ def test_quotecast(user_token):
         },
     )
 
-    session_id = TickerFetcher.get_session_id(user_token=user_token)
+    # A `session_id` only exists on the server which created it: all the calls
+    # must share the same connection, otherwise they may reach another server.
+    session_id = TickerFetcher.get_session_id(
+        user_token=user_token,
+        session=session,
+    )
 
     if session_id is None:
         raise TypeError("`session_id` is None")
 
-    TickerFetcher.subscribe(
+    subscribed = TickerFetcher.subscribe(
         ticker_request=ticker_request,
         session_id=session_id,
+        session=session,
     )
 
-    ticker = TickerFetcher.fetch_ticker(session_id=session_id)
+    assert subscribed is True
 
+    ticker = TickerFetcher.fetch_ticker(session_id=session_id, session=session)
 
     if ticker is None:
         raise TypeError("`ticker` is None")

@@ -2,9 +2,9 @@ name: Linting
 
 on:
   push:
-    branches: [ master ]
+    branches: [ main ]
   pull_request:
-    branches: [ master ]
+    branches: [ main ]
 
 jobs:
   build:
@@ -13,12 +13,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [3.9]
+        python-version: ['3.10']
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v2
+      uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
     - name: Install dependencies
@@ -27,7 +27,7 @@ jobs:
         python -m pip install flake8
     - name: Lint with flake8
       run: |
-        flake8 degiro_connector examples --ignore=E203,W503 --exclude=degiro_connector/quotecast/models,degiro_connector/trading/models --count --show-source --statistics --max-line-length=89
+        flake8 src/degiro_connector examples --ignore=E203,E704,W503 --per-file-ignores=src/degiro_connector/core/constants/urls.py:E501 --exclude=src/degiro_connector/quotecast/models,src/degiro_connector/trading/models --count --show-source --statistics --max-line-length=89
     # - name: Test with pytest
     #   run: |
     #     pytest -m "not network"

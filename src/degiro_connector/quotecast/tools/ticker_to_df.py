@@ -81,7 +81,9 @@ class TickerToDF:
             )
 
             df_utc = df.with_columns(
-                pl.col("LastDatetime").dt.convert_time_zone("UTC").alias("LastDatetimeUTC")
+                pl.col("LastDatetime")
+                .dt.convert_time_zone("UTC")
+                .alias("LastDatetimeUTC")
             )
             df_utc = df_utc.with_columns(
                 pl.col("LastDatetimeUTC").dt.replace_time_zone(None)
@@ -127,10 +129,12 @@ class TickerToDF:
         }
         self.__stored_request_duration_map.update(request_duration_map)
 
-        request_duration_s_df = pl.DataFrame({
-            "product_id": list(self.__stored_request_duration_map.keys()),
-            "request_duration_s": list(self.__stored_request_duration_map.values())
-        })
+        request_duration_s_df = pl.DataFrame(
+            {
+                "product_id": list(self.__stored_request_duration_map.keys()),
+                "request_duration_s": list(self.__stored_request_duration_map.values()),
+            }
+        )
 
         df = df.join(request_duration_s_df, on="product_id", how="left")
 
@@ -147,10 +151,12 @@ class TickerToDF:
         }
         self.__stored_response_datetime_map.update(response_datetime)
 
-        response_datetime_df = pl.DataFrame({
-            "product_id": list(self.__stored_response_datetime_map.keys()),
-            "response_datetime": list(self.__stored_response_datetime_map.values())
-        })
+        response_datetime_df = pl.DataFrame(
+            {
+                "product_id": list(self.__stored_response_datetime_map.keys()),
+                "response_datetime": list(self.__stored_response_datetime_map.values()),
+            }
+        )
 
         df = df.join(response_datetime_df, on="product_id", how="left")
 

@@ -7,8 +7,10 @@ from degiro_connector.trading.models.credentials import build_credentials
 
 logging.basicConfig(level=logging.DEBUG)
 
+
 def _wait_for_in_app_confirmation(trading_api: TradingAPI, in_app_token: str) -> bool:
-    """Waits for the user to confirm in-app and retries connection until successful or unrecoverable error.
+    """Waits for the user to confirm in-app.
+    Retries connection until successful or unrecoverable error.
     Returns True if confirmation succeeds, otherwise raises exception."""
     trading_api.credentials.in_app_token = in_app_token
     while True:
@@ -23,6 +25,7 @@ def _wait_for_in_app_confirmation(trading_api: TradingAPI, in_app_token: str) ->
                 raise retry_error
         except Exception as e:
             raise e
+
 
 credentials = build_credentials(
     location="config/config.json",
@@ -42,7 +45,9 @@ try:
 except DeGiroConnectionError as degiro_error:
     if degiro_error.error_details.status == 12:
         try:
-            if _wait_for_in_app_confirmation(trading_api, degiro_error.error_details.in_app_token):
+            if _wait_for_in_app_confirmation(
+                trading_api, degiro_error.error_details.in_app_token
+            ):
                 # ACCESS SESSION_ID
                 session_id = trading_api.connection_storage.session_id
         except Exception as e:

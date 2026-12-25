@@ -33,7 +33,12 @@ ticker_request = TickerRequest(
     },
 )
 
-session_id = TickerFetcher.get_session_id(user_token=user_token)
+# Use the same `session` for all the calls: a `session_id` is only known by the
+# server which created it.
+session_id = TickerFetcher.get_session_id(
+    user_token=user_token,
+    session=session,
+)
 
 if session_id is None:
     raise TypeError("`session_id` is None")

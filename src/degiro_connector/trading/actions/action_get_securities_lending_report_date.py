@@ -5,7 +5,9 @@ from orjson import loads
 
 from degiro_connector.core.constants import urls
 from degiro_connector.trading.models.credentials import Credentials
-from degiro_connector.trading.models.securities_lending import SecuritiesLendingReportDate
+from degiro_connector.trading.models.securities_lending import (
+    SecuritiesLendingReportDate,
+)
 from degiro_connector.core.abstracts.abstract_action import AbstractAction
 
 
@@ -84,4 +86,3 @@ class ActionGetSecuritiesLendingReportDate(AbstractAction):
             raw=raw,
             session=session,
         )
-

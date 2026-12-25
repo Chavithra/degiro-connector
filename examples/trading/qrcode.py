@@ -3,7 +3,7 @@ import cv2
 """
     You will need to install the following library  :
         - opencv-python
-    
+
     For instance by doing `pip install opencv-python`.
 """
 

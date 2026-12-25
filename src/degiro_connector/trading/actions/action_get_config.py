@@ -43,7 +43,7 @@ class ActionGetConfig(AbstractAction):
             logger.fatal(e)
             return None
 
-        if type(response_dict) != dict:
+        if not isinstance(response_dict, dict):
             return None
 
         return response_dict.get("data", None)

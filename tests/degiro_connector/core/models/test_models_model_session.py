@@ -1,11 +1,11 @@
 # IMPORTATIONS STANDARD
 import logging
 
+import certifi
 import pytest
 import requests
 from urllib3 import poolmanager
 import ssl
-import requests
 
 from degiro_connector.core.models.model_session import ModelSession
 from degiro_connector.core.constants import urls
@@ -55,8 +55,8 @@ class SecureAdapter(requests.adapters.HTTPAdapter):
     def cert_verify(self, conn, url, verify, cert):
         # CERT_REQUIRED need to be repeated here if we want the certificate get verified
         conn.cert_reqs = 'CERT_REQUIRED'
-        # Set the trusted CA certificate list. We assume the current directory is 'test'
-        conn.ca_certs = './tests/degiro_connector/core/models/root.pem'
+        # Set the trusted CA certificate list: `certifi` is maintained and installed by `requests`
+        conn.ca_certs = certifi.where()
 
 
 
@@ -94,8 +94,9 @@ def test_default_adapter():
 @pytest.mark.network
 def test_valid_adapter():
     adapter= SecureAdapter()
-    session_storage=ModelSession(adapter=adapter) 
+    session_storage=ModelSession()
     session = session_storage.session
+    session.mount("https://", adapter)
     url = urls.LOGIN
     payload_dict = {
         "queryParams": {},
@@ -120,8 +121,9 @@ def test_valid_adapter():
 @pytest.mark.network
 def test_faulty_adapter():
     adapter= FaultyAdapter()
-    session_storage=ModelSession(adapter=adapter) 
+    session_storage=ModelSession()
     session = session_storage.session
+    session.mount("https://", adapter)
     url = urls.LOGIN
     payload_dict = {
         "queryParams": {},
@@ -137,5 +139,5 @@ def test_faulty_adapter():
         session.send(prepped)
     except Exception as e:
         errorName = type(e).__name__
-    # result: errorName as a string stating the SSL error
-    assert errorName is not None
+    # result: the SSL handshake must be the reason of the failure
+    assert errorName == "SSLError"
