@@ -1,20 +1,91 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+import json
 import logging
-import os
 import time
-from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import requests
-from orjson import loads
 
-from degiro_connector.core.constants.urls import (
+from degiro_connector.core.constants.headers import TRADER_BASE_URL
+from degiro_connector.core.exceptions import (
+    DeGiroHTTPError,
+    DeGiroTransportError,
+    DeGiroValidationError,
+    SessionExpiredError,
+)
+from degiro_connector.core.http import (
+    build_http_session,
+    missing_default_headers,
+    quote_path_segment,
+    redact_secret,
+)
+from degiro_connector.quotecast.models.metric import MetricType
+from degiro_connector.quotecast.models.ticker import Ticker, TickerRequest
+from degiro_connector.quotecast.urls import (
     QUOTECAST,
     QUOTECAST_VERSION,
 )
-from degiro_connector.core.constants.headers import HEADERS as HEADER_MAP
-from degiro_connector.quotecast.models.ticker import Ticker, TickerRequest
-from degiro_connector.quotecast.models.metric import MetricType
+
+
+def _check_session_reset_payload(text: str) -> None:
+    """Raise ``SessionExpiredError`` if any frame in the JSON batch is ``sr``."""
+    stripped = text.strip()
+    if not stripped:
+        return
+    try:
+        frames = json.loads(stripped)
+    except json.JSONDecodeError:
+        return
+    if isinstance(frames, list) and any(
+        isinstance(item, dict) and item.get("m") == "sr" for item in frames
+    ):
+        raise SessionExpiredError('A new Quotecast "session_id" is required.')
+
+
+def _send_quotecast(
+    *,
+    active_session: requests.Session,
+    owns_session: bool,
+    method: str,
+    url: str,
+    display_url: str,
+    secret: str,
+    timeout: float,
+    params: dict[str, Any] | None = None,
+    data: str | None = None,
+) -> tuple[requests.Response, int]:
+    extra_headers = None if owns_session else missing_default_headers(active_session)
+    req = requests.Request(
+        method=method,
+        url=url,
+        params=params,
+        data=data,
+        headers=extra_headers,
+    )
+    prepped = active_session.prepare_request(request=req)
+    start_ns = time.perf_counter_ns()
+    try:
+        response = active_session.send(request=prepped, timeout=timeout)
+    except requests.RequestException as exc:
+        raise DeGiroTransportError(redact_secret(str(exc), secret), exc) from exc
+    duration_ns = time.perf_counter_ns() - start_ns
+
+    if response.status_code == 401:
+        raise SessionExpiredError(
+            "Quotecast session unauthorized or expired.",
+            status_code=response.status_code,
+            response_text=response.text,
+        )
+    if not response.ok:
+        raise DeGiroHTTPError(
+            status_code=response.status_code,
+            url=display_url,
+            response_text=response.text,
+        )
+    return response, duration_ns
 
 
 class TickerFetcher:
@@ -23,41 +94,14 @@ class TickerFetcher:
         return logging.getLogger(__name__)
 
     @staticmethod
-    def build_credentials(location: Path) -> dict[str, Any]:
-        content = os.environ.get("DEGIRO_ACCOUNT") or location.read_text()
-        config_dict = loads(content)
-
-        return config_dict
-
-    @staticmethod
     def build_session(
-        headers: dict | None = None,
-        hooks: dict | None = None,
+        headers: Mapping[str, str] | None = None,
+        hooks: Mapping[str, Callable[..., Any] | list[Callable[..., Any]]] | None = None,
     ) -> requests.Session:
-        """Setup a "requests.Session" object.
-        Args:
-            headers (dict, optional):
-                Headers to used for the Session.
-                Defaults to None.
-            hooks (dict, optional):
-                Hooks for the Session.
-                Defaults to None.
-
-        Returns:
-            requests.Session:
-                Session object with the right headers and hooks.
-        """
-
-        session = requests.Session()
-
-        if isinstance(headers, dict):
-            session.headers.update(headers)
-        else:
-            session.headers.update(HEADER_MAP)
-
-        if isinstance(hooks, dict):
+        """Setup a ``requests.Session`` object with default DEGIRO headers."""
+        session = build_http_session(headers=headers)
+        if hooks:
             session.hooks.update(hooks)
-
         return session
 
     @classmethod
@@ -66,47 +110,55 @@ class TickerFetcher:
         user_token: int,
         logger: logging.Logger | None = None,
         session: requests.Session | None = None,
-    ) -> str | None:
-        """Retrieves the "session_id" necessary to access the data-stream.
-        Args:
-            user_token (int):
-                User identifier in Degiro's API.
-            session (requests.Session, optional):
-                This object will be generated if None.
-                Defaults to None.
-            logger (logging.Logger, optional):
-                This object will be generated if None.
-                Defaults to None.
-        Returns:
-            str: Session id
-        """
-
+        request_timeout: float = 30.0,
+    ) -> str:
+        """Retrieve the ``session_id`` necessary to access the data stream."""
         if logger is None:
             logger = cls.build_logger()
-        if session is None:
-            session = cls.build_session()
+        owns_session = session is None
+        active_session = cls.build_session() if session is None else session
 
-        url = QUOTECAST
-        url = f"{url}/request_session"
-        version = QUOTECAST_VERSION
-        parameters = {"version": version, "userToken": user_token}
-        data = '{"referrer":"https://trader.degiro.nl"}'
-        request = requests.Request(method="POST", url=url, data=data, params=parameters)
-        prepped = session.prepare_request(request=request)
+        url = f"{QUOTECAST}/request_session"
+        parameters = {"version": QUOTECAST_VERSION, "userToken": user_token}
+        data = json.dumps({"referrer": TRADER_BASE_URL}, separators=(",", ":"))
 
         try:
-            response = session.send(request=prepped)
-            response_dict = loads(response.text)
-        except Exception as e:
-            logger.fatal(e)
-            return None
+            response, _ = _send_quotecast(
+                active_session=active_session,
+                owns_session=owns_session,
+                method="POST",
+                url=url,
+                display_url=url,
+                secret=str(user_token),
+                timeout=request_timeout,
+                params=parameters,
+                data=data,
+            )
+            raw_text = response.content.decode(
+                response.encoding or "utf-8",
+                errors="replace",
+            )
+            try:
+                response_dict = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise DeGiroValidationError(raw_data=raw_text, cause=exc) from exc
+        finally:
+            if owns_session:
+                active_session.close()
 
-        logger.info("get_session_id:response_dict: %s", response_dict)
-
-        if "sessionId" in response_dict:
-            return response_dict["sessionId"]
-        else:
-            return None
+        sid = (
+            response_dict.get("sessionId")
+            if isinstance(response_dict, dict)
+            else None
+        )
+        has_session = isinstance(sid, str) and bool(sid)
+        logger.debug("get_session_id: received sessionId=%s", has_session)
+        if not has_session or not isinstance(sid, str):
+            raise DeGiroValidationError(
+                raw_data=raw_text,
+                cause=ValueError("Quotecast request_session returned no sessionId."),
+            )
+        return sid
 
     @classmethod
     def fetch_ticker(
@@ -114,86 +166,58 @@ class TickerFetcher:
         session_id: str,
         session: requests.Session | None = None,
         logger: logging.Logger | None = None,
-    ) -> Ticker | None:
-        """Fetches data from the feed.
-        Args:
-            session_id (str):
-                API's session id.
-            session (requests.Session, optional):
-                This object will be generated if None.
-                Defaults to None.
-            logger (logging.Logger, optional):
-                This object will be generated if None.
-                Defaults to None.
+        request_timeout: float = 30.0,
+    ) -> Ticker:
+        """Fetch one batch of events from the Quotecast feed.
+
         Raises:
-            BrokenPipeError:
-                A new "session_id" is required.
-        Returns:
-            Ticker | None:
-                json_text : raw JSON data string.
-                response_datetime : reception timestamp.
-                request_duration : request duration.
+            SessionExpiredError: When DEGIRO signals a new ``session_id`` is required.
         """
+        del logger
+        encoded_sid = quote_path_segment(session_id, name="session_id")
+        owns_session = session is None
+        active_session = cls.build_session() if session is None else session
 
-        if logger is None:
-            logger = cls.build_logger()
-        if session is None:
-            session = cls.build_session()
-
-        url = f"{QUOTECAST}/{session_id}"
-        request = requests.Request(method="GET", url=url)
-        prepped = session.prepare_request(request=request)
-        start_ns = time.perf_counter_ns()
-
+        url = f"{QUOTECAST}/{encoded_sid}"
+        display_url = f"{QUOTECAST}/[REDACTED]"
         try:
-            response = session.send(request=prepped)
-            # We could have used : response.elapsed.total_seconds()
-            duration_ns = time.perf_counter_ns() - start_ns
-
-            if response.text == '[{"m":"sr"}]':
-                raise BrokenPipeError('A new "session_id" is required.')
-
-            ticker = Ticker(
-                json_text=response.text,
-                # There is no "date" header returned
-                # We could have used : response.cookies._now
-                response_datetime=datetime.now(),
+            response, duration_ns = _send_quotecast(
+                active_session=active_session,
+                owns_session=owns_session,
+                method="GET",
+                url=url,
+                display_url=display_url,
+                secret=session_id,
+                timeout=request_timeout,
+            )
+            raw_text = response.content.decode(
+                response.encoding or "utf-8",
+                errors="replace",
+            )
+            _check_session_reset_payload(raw_text)
+            return Ticker(
+                json_text=raw_text,
+                response_datetime=datetime.now(timezone.utc),
                 request_duration=timedelta(microseconds=duration_ns // 1000),
             )
-        except requests.HTTPError as e:
-            logger.fatal(e)
-            if isinstance(e.response, requests.Response):
-                logger.fatal(e.response.text)
-            return None
-        except Exception as e:
-            logger.fatal(e)
-            return None
-
-        return ticker
+        finally:
+            if owns_session:
+                active_session.close()
 
     @staticmethod
     def build_ticker_request_payload(ticker_request: TickerRequest) -> str:
-        """Build a payload like the following:
-        '{"controlData":"a_req(360017018.LastDate);a_req(360017018.LastTime);a_req(360017018.LastPrice);"}'
+        """Build a JSON payload such as:
+        '{"controlData":"a_req(360017018.LastDate);a_req(360017018.LastPrice);"}'
         """
-
-        request_map = ticker_request.request_map
-        request_type = ticker_request.request_type
-        request_function = "a_req" if (request_type == "subscription") else "a_rel"
-
-        payload = '{"controlData":"'
-
-        for product_id, metric_type_list in request_map.items():
-            for metric_type in metric_type_list:
-                if isinstance(metric_type, MetricType):
-                    metric_name = metric_type.name
-                else:
-                    metric_name = metric_type
-                payload += f"{request_function}({product_id}.{metric_name});"
-
-        payload += '"}'
-
-        return payload
+        request_function = (
+            "a_req" if ticker_request.request_type == "subscription" else "a_rel"
+        )
+        parts = [
+            f"{request_function}({product_id}.{metric_type.value});"
+            for product_id, metric_type_list in ticker_request.request_map.items()
+            for metric_type in metric_type_list
+        ]
+        return json.dumps({"controlData": "".join(parts)}, separators=(",", ":"))
 
     @classmethod
     def subscribe(
@@ -202,64 +226,174 @@ class TickerFetcher:
         session_id: str,
         session: requests.Session | None = None,
         logger: logging.Logger | None = None,
-    ) -> bool | None:
-        """Adds/removes metric from the data-stream.
-        Args:
-            ticker_request (TickerRequest):
-                list of subscriptions & unsubscriptions to do.
-                Example :
-                    ticker_request: TickerRequest = TickerRequest(
-                        request_type="subscription",
-                        request_map={
-                            "360017018" : [MetricType.LastDate, MetricType.LastPrice],
-                            "AAPL.BATS,E": [MetricType.LastPrice, MetricType.LastVolume],
-                            "360015751" : [MetricType.LastPrice, MetricType.LastVolume],
-                        },
-                    )
-            session_id (str):
-                API's session id.
-            session (requests.Session, optional):
-                This object will be generated if None.
-                Defaults to None.
-            logger (logging.Logger, optional):
-                This object will be generated if None.
-                Defaults to None.
-        Raises:
-            BrokenPipeError:
-                A new "session_id" is required.
-        Returns:
-            bool:
-                Whether or not the subscription succeeded.
-        """
+        request_timeout: float = 30.0,
+    ) -> None:
+        """Add or remove metrics from the data stream.
 
+        Raises:
+            SessionExpiredError: When DEGIRO signals a new ``session_id`` is required.
+        """
         if logger is None:
             logger = cls.build_logger()
-        if session is None:
-            session = cls.build_session()
+        encoded_sid = quote_path_segment(session_id, name="session_id")
+        owns_session = session is None
+        active_session = cls.build_session() if session is None else session
 
-        url = QUOTECAST
-        url = f"{url}/{session_id}"
+        url = f"{QUOTECAST}/{encoded_sid}"
+        display_url = f"{QUOTECAST}/[REDACTED]"
         data = cls.build_ticker_request_payload(ticker_request=ticker_request)
-
-        logger.info("subscribe:data %s", data[:100])
-
-        session_request = requests.Request(method="POST", url=url, data=data)
-        prepped = session.prepare_request(request=session_request)
-        response = None
+        logger.debug("subscribe:data %s", data[:100])
 
         try:
-            response = session.send(request=prepped)
-            response.raise_for_status()
+            response, _ = _send_quotecast(
+                active_session=active_session,
+                owns_session=owns_session,
+                method="POST",
+                url=url,
+                display_url=display_url,
+                secret=session_id,
+                timeout=request_timeout,
+                data=data,
+            )
+            raw_text = response.content.decode(
+                response.encoding or "utf-8",
+                errors="replace",
+            )
+            _check_session_reset_payload(raw_text)
+        finally:
+            if owns_session:
+                active_session.close()
 
-            if response.text == '[{"m":"sr"}]':
-                raise BrokenPipeError('A new "session_id" is required.')
 
-            return True
-        except requests.HTTPError as e:
-            logger.fatal(e)
-            if isinstance(e.response, requests.Response):
-                logger.fatal(e.response.text)
-            return None
-        except Exception as e:
-            logger.fatal(e)
-            return None
+class QuotecastSession:
+    """Stateful Quotecast client keeping HTTP affinity and subscriptions."""
+
+    def __init__(
+        self,
+        user_token: int,
+        *,
+        http_session: requests.Session | None = None,
+        request_timeout: float = 30.0,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._user_token = user_token
+        self._request_timeout = request_timeout
+        self._logger = logger or logging.getLogger(self.__module__)
+        self._owns_http_session = http_session is None
+        self._http_session = (
+            http_session
+            if http_session is not None
+            else TickerFetcher.build_session()
+        )
+        self._session_id: str | None = None
+        self._subscriptions: dict[str, list[MetricType]] = {}
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def subscriptions(self) -> dict[str, list[MetricType]]:
+        return {k: list(v) for k, v in self._subscriptions.items()}
+
+    def _require_session_id(self) -> str:
+        if self._session_id is None:
+            return self.connect()
+        return self._session_id
+
+    def connect(self) -> str:
+        """Acquire a fresh Quotecast ``session_id`` on the owned HTTP session."""
+        self._session_id = TickerFetcher.get_session_id(
+            user_token=self._user_token,
+            logger=self._logger,
+            session=self._http_session,
+            request_timeout=self._request_timeout,
+        )
+        return self._session_id
+
+    def subscribe(
+        self,
+        request_map: Mapping[str, Sequence[MetricType]],
+    ) -> None:
+        """Subscribe to metrics and remember them for ``reconnect()``."""
+        req = TickerRequest(
+            request_type="subscription",
+            request_map={k: list(v) for k, v in request_map.items()},
+        )
+        sid = self._require_session_id()
+        TickerFetcher.subscribe(
+            ticker_request=req,
+            session_id=sid,
+            session=self._http_session,
+            logger=self._logger,
+            request_timeout=self._request_timeout,
+        )
+        for vwd_id, metrics in req.request_map.items():
+            existing = self._subscriptions.setdefault(vwd_id, [])
+            for metric in metrics:
+                if metric not in existing:
+                    existing.append(metric)
+
+    def unsubscribe(
+        self,
+        request_map: Mapping[str, Sequence[MetricType]],
+    ) -> None:
+        """Unsubscribe from metrics and update tracked subscriptions."""
+        req = TickerRequest(
+            request_type="unsubscription",
+            request_map={k: list(v) for k, v in request_map.items()},
+        )
+        sid = self._require_session_id()
+        TickerFetcher.subscribe(
+            ticker_request=req,
+            session_id=sid,
+            session=self._http_session,
+            logger=self._logger,
+            request_timeout=self._request_timeout,
+        )
+        for vwd_id, metrics in req.request_map.items():
+            existing = self._subscriptions.get(vwd_id)
+            if existing is None:
+                continue
+            remaining = [m for m in existing if m not in metrics]
+            if remaining:
+                self._subscriptions[vwd_id] = remaining
+            else:
+                del self._subscriptions[vwd_id]
+
+    def poll(self) -> Ticker:
+        """Long-poll the Quotecast feed on the active session."""
+        sid = self._require_session_id()
+        return TickerFetcher.fetch_ticker(
+            session_id=sid,
+            session=self._http_session,
+            logger=self._logger,
+            request_timeout=self._request_timeout,
+        )
+
+    def reconnect(self) -> str:
+        """Acquire a new ``session_id`` and replay all active subscriptions."""
+        sid = self.connect()
+        if self._subscriptions:
+            req = TickerRequest(
+                request_type="subscription",
+                request_map=self.subscriptions,
+            )
+            TickerFetcher.subscribe(
+                ticker_request=req,
+                session_id=sid,
+                session=self._http_session,
+                logger=self._logger,
+                request_timeout=self._request_timeout,
+            )
+        return sid
+
+    def close(self) -> None:
+        if self._owns_http_session:
+            self._http_session.close()
+
+    def __enter__(self) -> QuotecastSession:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()

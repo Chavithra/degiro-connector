@@ -5,44 +5,70 @@ authors = [
 name = "degiro-connector"
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
 ]
 dependencies = [
     "isodate>=0.6.1",
-    "orjson>=3.11.6",
     "pydantic>=2.11.7",
     "pyotp>=2.9.0",
     "requests>=2.33.0",
-    "wrapt>=2.2.1",
 ]
 description = "This is yet another library to access Degiro's API."
 license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10"
-version = "3.1.0"
+version = "4.0.0a1"
+
+[project.scripts]
+degiro-connector = "degiro_connector.cli:main"
 
 [project.urls]
 repository = "https://github.com/chavithra/degiro-connector"
 
 [project.optional-dependencies]
+all = [
+    "cyclopts>=3.0.0",
+    "jmespath>=1.0.1",
+    "polars>=1.33.0",
+    "rich>=13.0.0",
+]
+cli = [
+    "cyclopts>=3.0.0",
+    "jmespath>=1.0.1",
+    "rich>=13.0.0",
+]
 dev = [
     "black>=26.10.1",
     "flake8>=7.3.0",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
     "pytest-mock>=3.17.0",
+    "types-jmespath>=1.0.2",
     "types-requests>=2.33.0.20261030",
-]
-qrcode = [
-    "opencv-python>=4.12.0.88",
 ]
 quotecast = [
     "polars>=1.33.0",
 ]
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+degiro_connector = ["py.typed"]
+
+[tool.mypy]
+mypy_path = "src"
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = ["isodate", "isodate.*"]
+ignore_missing_imports = true

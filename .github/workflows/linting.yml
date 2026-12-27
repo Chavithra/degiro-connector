@@ -1,4 +1,4 @@
-name: Linting
+name: CI
 
 on:
   push:
@@ -7,27 +7,29 @@ on:
     branches: [ main ]
 
 jobs:
-  build:
-
+  check:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10']
+        python-version: ['3.10', '3.11', '3.12', '3.13']
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install flake8
-    - name: Lint with flake8
-      run: |
-        flake8 src/degiro_connector examples --ignore=E203,E704,W503 --per-file-ignores=src/degiro_connector/core/constants/urls.py:E501 --exclude=src/degiro_connector/quotecast/models,src/degiro_connector/trading/models --count --show-source --statistics --max-line-length=89
-    # - name: Test with pytest
-    #   run: |
-    #     pytest -m "not network"
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+      - name: Lint with flake8
+        run: |
+          flake8 src tests examples --ignore=E203,E704,W503 --count --show-source --statistics --max-line-length=89
+      - name: Typecheck with mypy
+        run: |
+          mypy src
+      - name: Test with pytest
+        run: |
+          pytest -m "not network"

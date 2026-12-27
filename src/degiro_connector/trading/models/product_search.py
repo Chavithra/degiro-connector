@@ -1,105 +1,72 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, Field, model_validator
+
+from degiro_connector.core.models.base import DeGiroExtraModel, DeGiroModel
 
 
-class ProductInfo(BaseModel):
-    model_config = ConfigDict(
-        extra="allow",
-        alias_generator=to_camel,
-        validate_by_name=True,
-    )
+class _SearchRequest(DeGiroModel):
+    pass
 
 
-class ProductsConfig(ProductInfo):
-    values: dict
+class _PaginatedSearchRequest(_SearchRequest):
+    search_text: str
+    offset: int = Field(ge=0)
+    limit: int = Field(gt=0)
+    require_total: bool
+    sort_columns: str
+    sort_types: str
 
 
-class BondsRequest(ProductInfo):
+class BondsRequest(_PaginatedSearchRequest):
     bond_issuer_type_id: int
     bond_exchange_id: int
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
 
 
-class ETFsRequest(ProductInfo):
+class ETFsRequest(_PaginatedSearchRequest):
     popular_only: bool
     input_aggregate_types: str
     input_aggregate_values: str
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
 
 
-class FundsRequest(ProductInfo):
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
+class FundsRequest(_PaginatedSearchRequest):
+    pass
 
 
-class FuturesRequest(ProductInfo):
+class FuturesRequest(_PaginatedSearchRequest):
     future_exchange_id: int
     underlying_isin: str
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
 
 
-class LeveragedsRequest(ProductInfo):
+class LeveragedsRequest(_PaginatedSearchRequest):
     popular_only: bool
     input_aggregate_types: str
     input_aggregate_values: str
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
     underlying_product_id: int | None = Field(default=None)
     shortlong: str | None = Field(default=None)
 
 
-class LookupRequest(ProductInfo):
+class LookupRequest(_SearchRequest):
     search_text: str
-    limit: int = Field(default=5)
-    offset: int = Field(default=0)
+    limit: int = Field(default=5, gt=0)
+    offset: int = Field(default=0, ge=0)
     product_type_id: int | None = Field(default=None)
 
 
-class OptionsRequest(ProductInfo):
+class OptionsRequest(_PaginatedSearchRequest):
     input_aggregate_types: str
     input_aggregate_values: str
     option_exchange_id: int
     underlying_isin: str
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
 
 
-class StocksRequest(ProductInfo):
+class StocksRequest(_SearchRequest):
     exchange_id: int | None = Field(default=None)
     is_in_us_green_list: bool | None = Field(default=None, alias="isInUSGreenList")
     index_id: int | None = Field(default=None)
-    offset: int = Field(default=10)
-    limit: int = Field(default=0)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=10, gt=0)
     require_total: bool = Field(default=False)
     search_text: str | None = Field(default=None)
     sort_columns: str = Field(default="name")
@@ -107,46 +74,40 @@ class StocksRequest(ProductInfo):
     stock_country_id: int | None = Field(default=None)
 
 
-class WarrantsRequest(ProductInfo):
-    search_text: str
-    offset: int
-    limit: int
-    require_total: bool
-    sort_columns: str
-    sort_types: str
+class WarrantsRequest(_PaginatedSearchRequest):
+    pass
 
 
 class ProductBatch(BaseModel):
     offset: int
-    products: list[dict] | None = Field(default=None)
-    response_datetime: datetime = Field(default_factory=datetime.now)
+    products: list[dict[str, Any]] | None = Field(default=None)
+    response_datetime: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
     total: int = Field(default=0)
 
 
-class UnderlyingsRequest(ProductInfo):
+class UnderlyingsRequest(_SearchRequest):
     future_exchange_id: int | None = Field(default=None)
     option_exchange_id: int | None = Field(default=None)
 
-    int_account: int | None = Field(default=None)
-    session_id: str | None = Field(default=None)
-
-    @model_validator(mode="before")
-    @classmethod
-    def one_of(cls, data: Any):
-        if isinstance(data, dict):
-            if "future_exchange_id" in data and "option_exchange_id" in data:
-                raise ValueError(
-                    "Can't set both: `future_exchange_id` and `option_exchange_id`."
-                )
-            if "future_exchange_id" not in data and "option_exchange_id" not in data:
-                raise ValueError(
-                    "One of these parameters should be set: `future_exchange_id` or `option_exchange_id`."
-                )
-
-        return data
+    @model_validator(mode="after")
+    def one_of(self) -> "UnderlyingsRequest":
+        has_future = self.future_exchange_id is not None
+        has_option = self.option_exchange_id is not None
+        if has_future and has_option:
+            raise ValueError(
+                "Can't set both: `future_exchange_id` and `option_exchange_id`."
+            )
+        if not has_future and not has_option:
+            raise ValueError(
+                "One of these parameters should be set: "
+                "`future_exchange_id` or `option_exchange_id`."
+            )
+        return self
 
 
-class Underlying(ProductInfo):
+class Underlying(DeGiroExtraModel):
     contract_type: int | None = Field(default=None)
     isin: str | None = Field(default=None)
     name: str | None = Field(default=None)

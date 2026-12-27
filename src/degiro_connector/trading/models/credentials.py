@@ -1,54 +1,48 @@
-import os
-from pathlib import Path
+from typing import Any
 
-from orjson import loads
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 
 class Credentials(BaseModel):
     int_account: int | None = Field(default=None)
     username: str
-    password: str
-    totp_secret_key: str | None = Field(default=None)
-    one_time_password: int | None = Field(default=None)
-    in_app_token: str | None = Field(default=None)
-    # "Remember this device": filled by `remember_device`, sent on later logins so that
-    # DeGiro skips the in-app approval (see README).
-    device_id: str | None = Field(default=None)
-    user_tokens: list[dict] | None = Field(default=None)
-    device_cookies: dict[str, str] | None = Field(default=None)
+    password: SecretStr
+    totp_secret_key: SecretStr | None = Field(default=None)
+    one_time_password: str | None = Field(default=None, repr=False)
+    in_app_token: str | None = Field(default=None, repr=False)
 
-    @field_validator("totp_secret_key")
+    @field_validator("one_time_password", mode="before")
     @classmethod
-    def one_of(cls, v: int, info: ValidationInfo):
-        if "one_time_password" in info.data and info.data["one_time_password"] is not None:
-            raise ValueError(
-                "You can't set both `one_time_password` and `totp_secret_key`."
+    def _normalize_otp(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("`one_time_password` must be a string, not a bool.")
+        if isinstance(value, int):
+            if value < 0:
+                raise ValueError("`one_time_password` must not be negative.")
+            return f"{value:06d}"
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("`one_time_password` must not be empty.")
+            return stripped
+        return value
+
+    @model_validator(mode="after")
+    def one_of(self) -> "Credentials":
+        provided = [
+            name
+            for name, value in (
+                ("totp_secret_key", self.totp_secret_key),
+                ("one_time_password", self.one_time_password),
+                ("in_app_token", self.in_app_token),
             )
-        return v
-
-
-def build_credentials(location: str = "", override: dict | None = None) -> Credentials:
-    if not location and not override:
-        raise AttributeError("You need to provide at least on argument.")
-
-    if location:
-        location_path = Path(location)
-    else:
-        location_path = None
-
-    env_content = os.environ.get("DEGIRO_ACCOUNT")
-
-    if env_content:
-        config = loads(env_content)
-    elif location_path and location_path.exists():
-        config = loads(location_path.read_text())
-    else:
-        config = {}
-
-    if override:
-        config.update(override)
-
-    credentials = Credentials.model_validate(obj=config)
-
-    return credentials
+            if value is not None
+        ]
+        if len(provided) > 1:
+            joined = ", ".join(f"`{name}`" for name in provided)
+            raise ValueError(
+                f"You can't set multiple 2FA/challenge fields together: {joined}."
+            )
+        return self

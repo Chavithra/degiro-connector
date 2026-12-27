@@ -1,23 +1,19 @@
 from pathlib import Path
 
-from degiro_connector.trading.actions.action_get_company_logo import (
-    ActionGetCompanyLogo,
-)
-from degiro_connector.trading.actions.action_get_company_logo_url import (
-    ActionGetCompanyLogoUrl,
-)
+from degiro_connector.trading import get_company_logo, get_company_logo_url
 
-if __name__ == "__main__":
-    # No credentials, configuration file, or connect() call are needed.
+
+def main() -> None:
+    # No credentials, login, or TradingClient required.
     product_isin = "US0378331005"  # Apple
-    logo_url = ActionGetCompanyLogoUrl.get_company_logo_url(product_isin)
+    logo_url = get_company_logo_url(product_isin)
     print(logo_url)
 
-    logo = ActionGetCompanyLogo.get_company_logo(product_isin, include_metadata=True)
-    if logo is None:
-        raise SystemExit("Could not download the company logo.")
-
-    # Use Content-Type to choose .svg, .png, etc.; unknown types use .bin.
+    logo = get_company_logo(product_isin, request_timeout=30.0)
     output = Path(f"apple-logo{logo.extension}")
     output.write_bytes(logo.content)
     print(f"Saved {len(logo.content)} bytes ({logo.content_type}) to {output}")
+
+
+if __name__ == "__main__":
+    main()

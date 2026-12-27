@@ -1,15 +1,12 @@
-import json
 import logging
+import os
 
-from degiro_connector.quotecast.tools.ticker_fetcher import TickerFetcher
+from degiro_connector.quotecast.tools.ticker_fetcher import QuotecastSession
 
 logging.basicConfig(level=logging.INFO)
 
-with open("config/config.json") as config_file:
-    config_dict = json.load(config_file)
+user_token = int(os.environ["DEGIRO_USER_TOKEN"])
 
-user_token = config_dict.get("user_token")  # HERE GOES YOUR USER_TOKEN
-
-session_id = TickerFetcher.get_session_id(user_token=user_token)
-
-print("You are now connected, with the session id :", session_id)
+with QuotecastSession(user_token=user_token) as qc:
+    session_id = qc.connect()
+    print("You are now connected, session_id received:", bool(session_id))

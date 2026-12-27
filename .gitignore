@@ -1,23 +1,29 @@
 # ROOT FOLDERS
+/.mypy_cache
+/.pytest_cache
 /.tox
+/.venv
 /.vscode
 /bat
 /build
 /dist
-/logs
-/notes
 /dump
+/logs
+/notebook
+/notes
 
 # ROOT FILES
 /src/*.egg-info
 /*.py
-!/setup.py
 
 # FOLDERS
 __pycache__
 
 # FILES
 .coverage
+.env
+.env.*
+!.env.example
 *.bat
 *.csv
 *.db
@@ -27,11 +33,11 @@ __pycache__
 *.log
 *.pickle
 *.png
+*.py[cod]
 *.sh
 *.txt
 *.xlsx
 *.lock
-!*template.json
 !pytest.ini
 
 # IDEs
