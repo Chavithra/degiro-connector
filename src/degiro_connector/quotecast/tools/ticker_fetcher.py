@@ -129,10 +129,10 @@ class TickerFetcher:
             BrokenPipeError:
                 A new "session_id" is required.
         Returns:
-            Quotecast:
-                json_data : raw JSON data string.
-                metadata.response_datetime : reception timestamp.
-                metadata.request_duration : request duration.
+            Ticker | None:
+                json_text : raw JSON data string.
+                response_datetime : reception timestamp.
+                request_duration : request duration.
         """
 
         if logger is None:

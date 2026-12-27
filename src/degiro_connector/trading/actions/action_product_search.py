@@ -58,13 +58,13 @@ class ActionProductSearch(AbstractAction):
     ) -> ProductBatch | dict | None:
         """Search products.
         Example 1:
-            request = ProductBatch.LookupRequest(
+            request = LookupRequest(
                 search_text='APPLE',
                 limit=10,
                 offset=0,
             )
         Example 2:
-            request = ProductBatch.StocksRequest(
+            request = StocksRequest(
                 index_id=5,
                 is_in_us_green_list=False,
                 stock_country_id=886,

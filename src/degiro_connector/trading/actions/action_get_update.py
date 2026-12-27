@@ -10,30 +10,6 @@ from degiro_connector.core.abstracts.abstract_action import AbstractAction
 
 
 class ActionGetUpdate(AbstractAction):
-    # ACTION_MATCHING = {
-    #     "B": Order.Action.Value("BUY"),
-    #     "S": Order.Action.Value("SELL"),
-    # }
-    # ORDER_MATCHING = {
-    #     "buysell": "action",
-    #     "contractSize": "contract_size",
-    #     "contractType": "contract_type",
-    #     "currency": "currency",
-    #     "date": "hour",
-    #     "id": "id",
-    #     "isDeletable": "is_deletable",
-    #     "isModifiable": "is_modifiable",
-    #     "orderTimeTypeId": "time_type",
-    #     "orderTypeId": "order_type",
-    #     "price": "price",
-    #     "product": "product",
-    #     "productId": "product_id",
-    #     "quantity": "quantity",
-    #     "size": "size",
-    #     "stopPrice": "stop_price",
-    #     "totalOrderValue": "total_order_value",
-    # }
-
     @staticmethod
     def build_model(response: requests.Response) -> AccountUpdate:
         model = AccountUpdate.model_validate_json(json_data=response.text)

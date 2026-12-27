@@ -18,12 +18,6 @@ ticker_to_df = TickerToDF()
 ticker_request = TickerRequest(
     request_type="subscription",
     request_map={
-        "360015751": [
-            "LastDate",
-            "LastTime",
-            "LastPrice",
-            "LastVolume",
-        ],
         "AAPL.BATS,E": [
             "LastDate",
             "LastTime",

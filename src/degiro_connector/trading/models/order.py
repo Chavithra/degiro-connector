@@ -17,15 +17,6 @@ class OrderType(int, Enum):
     STOP_LIMIT = 1
     STOP_LOSS = 3
 
-    # LIMIT_HIT = ?;
-    # TRAILING_STOP = ?;
-    # JOIN = ?;
-    # STANDARD_SIZE = ?;
-    # STANDARD_AMOUNT = ?;
-    # TAKE_PROFIT = ?;
-    # COMBINED = ?;
-    # OCO = ?;
-
 
 class TimeType(int, Enum):
     GOOD_TILL_CANCELED = 3

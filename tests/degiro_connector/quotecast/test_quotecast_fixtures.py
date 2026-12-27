@@ -4,18 +4,11 @@ import logging
 import pytest
 import urllib3
 
-from degiro_connector.quotecast.api import API as QuotecastAPI
-
 # SETUP LOGGING
 logging.basicConfig(level=logging.FATAL)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # TESTS FIXTURES
-@pytest.mark.quotecast
-def test_fixture_quotecast(quotecast):
-    assert isinstance(quotecast, QuotecastAPI)
-
-
 @pytest.mark.quotecast
 @pytest.mark.network
 def test_fixture_quotecast_session_id(quotecast_session_id):
