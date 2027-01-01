@@ -1,8 +1,10 @@
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, Field
+
+from degiro_connector.core.models.base import DeGiroModel
 
 
 class Interval(str, Enum):
@@ -27,12 +29,7 @@ class Interval(str, Enum):
     YTD = "YTD"
 
 
-class ChartRequest(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        validate_by_name=True,
-    )
-
+class ChartRequest(DeGiroModel):
     callback: str = Field(default="vwd.hchart.seriesRequestManager.sync_response")
     culture: str
     override: dict[str, str] = Field(default_factory=dict)
@@ -47,7 +44,7 @@ class ChartRequest(BaseModel):
 
 class Series(BaseModel):
     expires: datetime
-    data: list | dict
+    data: list[Any] | dict[str, Any]
     id: str
     type: str
     times: str | None = Field(default=None)

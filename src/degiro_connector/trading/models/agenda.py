@@ -1,8 +1,10 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, Field, field_serializer, model_validator
+
+from degiro_connector.core.models.base import DeGiroModel
 
 
 class CalendarType(str, Enum):
@@ -14,13 +16,7 @@ class CalendarType(str, Enum):
     SPLIT_CALENDAR = "SplitCalendar"
 
 
-class AgendaRequest(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        extra="allow",
-        validate_by_name=True,
-    )
-
+class AgendaRequest(DeGiroModel):
     calendar_type: CalendarType
     classifications: str | None = Field(default=None)
     company_name: str | None = Field(default=None)
@@ -34,15 +30,32 @@ class AgendaRequest(BaseModel):
     units: str | None = Field(default=None)
     isin: str | None = Field(default=None)
 
-    int_account: int | None = Field(default=None)
-    session_id: str | None = Field(default=None)
+    @model_validator(mode="after")
+    def _validate_date_order(self) -> "AgendaRequest":
+        start = (
+            self.start_date.astimezone(timezone.utc)
+            if self.start_date.tzinfo is not None
+            else self.start_date.replace(tzinfo=timezone.utc)
+        )
+        end = (
+            self.end_date.astimezone(timezone.utc)
+            if self.end_date.tzinfo is not None
+            else self.end_date.replace(tzinfo=timezone.utc)
+        )
+        if start > end:
+            raise ValueError(
+                f"`start_date` ({self.start_date}) must be <= `end_date` "
+                f"({self.end_date})."
+            )
+        return self
 
     @field_serializer("start_date", "end_date")
-    def serialize_datetime(self, v: datetime | None) -> str | None:
-        return v.strftime("%Y-%m-%dT%H:%M:%SZ") if v else None
+    def serialize_datetime(self, v: datetime) -> str:
+        dt = v.astimezone(timezone.utc) if v.tzinfo is not None else v
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class Agenda(BaseModel):
-    items: list[dict]
+    items: list[dict[str, Any]]
     offset: int
     total: int

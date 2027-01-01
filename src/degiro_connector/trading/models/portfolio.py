@@ -1,8 +1,7 @@
 from datetime import date as Date
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict
-from pydantic.alias_generators import to_camel
+from degiro_connector.core.models.base import DeGiroExtraModel, DeGiroModel
 
 
 class Period(str, Enum):
@@ -12,41 +11,19 @@ class Period(str, Enum):
     ONE_YEAR = "1Y"
 
 
-class PortfolioValueRequest(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        validate_by_name=True,
-    )
-
+class PortfolioValueRequest(DeGiroModel):
     period: Period
 
 
-class PortfolioReturnRequest(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        validate_by_name=True,
-    )
-
+class PortfolioReturnRequest(DeGiroModel):
     period: Period
 
 
-class PortfolioValue(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        extra="allow",
-        validate_by_name=True,
-    )
-
+class PortfolioValue(DeGiroExtraModel):
     date: Date
     value: float
 
 
-class PortfolioReturn(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        extra="allow",
-        validate_by_name=True,
-    )
-
+class PortfolioReturn(DeGiroExtraModel):
     date: Date
     value: float

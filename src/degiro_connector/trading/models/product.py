@@ -1,16 +1,12 @@
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, Field
+
+from degiro_connector.core.models.base import DeGiroExtraModel
 
 
-class ProductItem(BaseModel):
-    model_config = ConfigDict(
-        extra="allow",
-        alias_generator=to_camel,
-        validate_by_name=True,
-    )
-
+class ProductItem(DeGiroExtraModel):
     active: bool | None = Field(default=None)
     buy_order_types: list[str] | None = Field(default=None)
     category: str | None = Field(default=None)
@@ -52,35 +48,24 @@ class ProductInfo(BaseModel):
     data: dict[int, ProductItem] = Field(default_factory=dict)
 
 
-class FinancialStatements(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        extra="allow",
-        validate_by_name=True,
-    )
-
-    annual: list[dict] = Field(default_factory=list)
+class FinancialStatements(DeGiroExtraModel):
+    annual: list[dict[str, Any]] = Field(default_factory=list)
     currency: str | None = Field(default=None)
-    interim: list[dict] = Field(default_factory=list)
+    interim: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class StatementsWrapper(BaseModel):
     data: FinancialStatements
 
 
-class EstimatesSummaries(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        extra="allow",
-        validate_by_name=True,
-    )
-    annual: list[dict] = Field(default_factory=list)
-    interim: list[dict] = Field(default_factory=list)
+class EstimatesSummaries(DeGiroExtraModel):
+    annual: list[dict[str, Any]] = Field(default_factory=list)
+    interim: list[dict[str, Any]] = Field(default_factory=list)
     ric: str | None = Field(default=None)
     currency: str | None = Field(default=None)
-    lastUpdated: datetime | None = Field(default=None)
-    lastRetrieved: datetime | None = Field(default=None)
-    preferredMeasure: str | None = Field(default=None)
+    last_updated: datetime | None = Field(default=None)
+    last_retrieved: datetime | None = Field(default=None)
+    preferred_measure: str | None = Field(default=None)
 
 
 class SummariesWrapper(BaseModel):

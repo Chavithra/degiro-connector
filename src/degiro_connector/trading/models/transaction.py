@@ -1,34 +1,15 @@
-from datetime import date, datetime
+from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, Field
+
+from degiro_connector.core.models.base import DateRangeRequest, DeGiroExtraModel
 
 
-class HistoryRequest(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        validate_by_name=True,
-    )
-
-    from_date: date
-    to_date: date
+class HistoryRequest(DateRangeRequest):
     group_transactions_by_order: bool = Field(default=False)
 
-    int_account: int | None = Field(default=None)
-    session_id: str | None = Field(default=None)
 
-    @field_serializer("from_date", "to_date")
-    def serialize_date(self, v: date | None) -> str | None:
-        return v.strftime("%d/%m/%Y") if v else None
-
-
-class HistoryItem(BaseModel):
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        extra="allow",
-        validate_by_name=True,
-    )
-
+class HistoryItem(DeGiroExtraModel):
     auto_fx_fee_in_base_currency: float | None = Field(default=None)
     buysell: str | None = Field(default=None)
     counter_party: str | None = Field(default=None)
