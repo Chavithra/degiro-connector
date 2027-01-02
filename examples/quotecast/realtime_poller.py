@@ -1,37 +1,30 @@
 import logging
 import os
 
-from degiro_connector.core.exceptions import SessionExpiredError
-from degiro_connector.quotecast.models.metric import MetricType
-from degiro_connector.quotecast.tools.ticker_fetcher import QuotecastSession
-from degiro_connector.quotecast.tools.ticker_to_df import TickerToDF
+from degiro_connector.quotecast import MetricType, QuoteSnapshot, QuotecastClient
 
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.INFO)
 
 user_token = int(os.environ["DEGIRO_USER_TOKEN"])
-ticker_to_df = TickerToDF()
+snapshot = QuoteSnapshot()
 
-with QuotecastSession(user_token=user_token) as qc:
-    qc.subscribe(
-        {
-            "AAPL.BATS,E": [
-                MetricType.LastDate,
-                MetricType.LastTime,
-                MetricType.LastPrice,
-                MetricType.LastVolume,
-            ],
-        }
-    )
+with QuotecastClient(user_token=user_token) as client:
+    with client.open_stream() as stream:
+        stream.subscribe(
+            {
+                "AAPL.BATS,E": [
+                    MetricType.LastDate,
+                    MetricType.LastTime,
+                    MetricType.LastPrice,
+                    MetricType.LastVolume,
+                ],
+            }
+        )
 
-    while True:
         try:
-            ticker = qc.poll()
-            df = ticker_to_df.parse(ticker=ticker)
-            if df is not None:
-                print(df)
-        except SessionExpiredError:
-            ticker_to_df.reset()
-            qc.reconnect()
+            for batch in stream.iter_batches(auto_reconnect=True):
+                if batch.metrics or batch.unregistered:
+                    snapshot = snapshot.apply(batch)
+                    print(snapshot.to_rows())
         except KeyboardInterrupt:
             print("KeyboardInterrupt")
-            break

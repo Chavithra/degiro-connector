@@ -36,10 +36,14 @@ def compile_query(expression: str, *, label: str = "--query") -> Any:
         raise OutputFormatError(f"Invalid {label} expression: {exc}") from exc
 
 
-def evaluate_query(expression: str, data: Any) -> Any:
-    """Evaluate a JMESPath expression against JSON-native ``data``."""
-    compiled = compile_query(expression)
+def evaluate_compiled_query(compiled: Any, data: Any) -> Any:
+    """Evaluate a pre-compiled JMESPath expression against JSON-native ``data``."""
     try:
         return compiled.search(data, options=_JMESPATH_OPTIONS)
     except jmespath.exceptions.JMESPathError as exc:
         raise OutputFormatError(f"Invalid --query expression: {exc}") from exc
+
+
+def evaluate_query(expression: str, data: Any) -> Any:
+    """Evaluate a JMESPath expression against JSON-native ``data``."""
+    return evaluate_compiled_query(compile_query(expression), data)

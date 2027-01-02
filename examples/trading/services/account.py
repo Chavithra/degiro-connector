@@ -20,7 +20,7 @@ def main() -> None:
     credentials = Credentials(
         username=os.environ["DEGIRO_USERNAME"],
         password=os.environ["DEGIRO_PASSWORD"],
-        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET"),
+        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET") or None,
     )
     today = date.today()
     month_ago = today - timedelta(days=30)
@@ -40,7 +40,7 @@ def main() -> None:
         overview = client.account.get_overview(
             OverviewRequest(from_date=month_ago, to_date=today)
         )
-        print("Cash movements:", len(overview.cash_movements or []))
+        print("Cash movements:", len(overview.cash_movements))
 
         report_req = ReportRequest(
             country="FR",
@@ -51,8 +51,8 @@ def main() -> None:
         )
         account_report = client.account.get_account_report(report_req)
         position_report = client.account.get_position_report(report_req)
-        print("Account CSV bytes:", len(account_report.content))
-        print("Position CSV bytes:", len(position_report.content))
+        print("Account CSV chars:", len(account_report.content))
+        print("Position CSV chars:", len(position_report.content))
 
         payments = client.account.get_upcoming_payments()
         print("Upcoming payments:", len(payments.data))

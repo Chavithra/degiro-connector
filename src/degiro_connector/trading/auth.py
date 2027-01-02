@@ -1,5 +1,8 @@
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 import copy
-from http.cookiejar import Cookie, CookieJar
+from http.cookiejar import Cookie
+import json
 from typing import Any, NoReturn
 
 import pyotp
@@ -11,12 +14,20 @@ from degiro_connector.core.exceptions import (
     DeGiroAuthError,
     DeGiroHTTPError,
     DeGiroTransportError,
-    DeGiroValidationError,
     InAppApprovalPendingError,
     InAppApprovalRequiredError,
     MaintenanceError,
     SessionExpiredError,
     TwoFactorRequiredError,
+)
+from degiro_connector.core.http import (
+    build_validation_error,
+    decode_response_text,
+    raise_for_status,
+    redact_request_error_secrets,
+    redact_secret_fields,
+    redact_secrets,
+    require_positive_int,
 )
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.credentials import Credentials
@@ -32,8 +43,9 @@ from degiro_connector.trading.transport import (
     AuthMode,
     TradingTransport,
     build_http_session,
-    is_degiro_cookie_domain,
+    degiro_cookies,
     missing_default_headers,
+    remove_degiro_cookies,
 )
 
 DEVICE_COOKIE_PREFIX = "device"  # deviceUUID, deviceToken
@@ -50,65 +62,160 @@ def _unwrap_secret(value: str | SecretStr) -> str:
     return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
-_is_degiro_cookie_domain = is_degiro_cookie_domain
-
-
-def _snapshot_cookies(http_session: requests.Session) -> list[Cookie] | None:
-    jar = getattr(http_session, "cookies", None)
-    if not isinstance(jar, CookieJar):
-        return None
-    return [copy.copy(cookie) for cookie in jar]
-
-
-def _restore_cookies(
-    http_session: requests.Session,
-    snapshot: list[Cookie] | None,
+def _restore_degiro_cookies(
+    http_session: requests.Session, snapshot: list[Cookie]
 ) -> None:
-    if snapshot is None:
-        return
-    jar = getattr(http_session, "cookies", None)
-    if not isinstance(jar, CookieJar):
-        return
-    jar.clear()
+    remove_degiro_cookies(http_session)
     for cookie in snapshot:
-        jar.set_cookie(cookie)
+        http_session.cookies.set_cookie(cookie)
 
 
 def _missing_default_headers(http_session: requests.Session) -> dict[str, str] | None:
     return missing_default_headers(http_session) or None
 
 
+_SECRET_KEY_TOKENS = ("token", "secret", "key", "auth", "pass")
+
+
+def _scrub(text: str, secrets: Collection[str]) -> str:
+    return redact_secrets(redact_secret_fields(text), secrets)
+
+
+def _post(
+    http_session: requests.Session,
+    url: str,
+    *,
+    secrets: Collection[str] = (),
+    **kwargs: Any,
+) -> requests.Response:
+    """POST without letting a network error carry the request and its secrets."""
+    try:
+        return http_session.post(url, allow_redirects=False, **kwargs)
+    except requests.RequestException as exc:
+        failure = redact_request_error_secrets(exc, secrets)
+    # Raised outside ``except`` so the raw error is not kept as context.
+    raise DeGiroTransportError(str(failure), failure) from failure
+
+
 def _parse_login_response(
     response: requests.Response,
     *,
     url: str,
+    secrets: Collection[str],
 ) -> str:
+    text = decode_response_text(response)
     if response.status_code == 200:
         try:
-            session_id = LoginSuccess.model_validate_json(response.text).session_id
-        except ValidationError as exc:
-            raise DeGiroValidationError(raw_data=response.text, cause=exc) from exc
-        if not session_id:
-            raise DeGiroValidationError(
-                raw_data=response.text,
-                cause=ValueError("Login returned an empty session_id."),
-            )
-        return session_id
+            session_id = LoginSuccess.model_validate_json(text).session_id
+            return TradingSession(session_id=session_id).session_id
+        except ValueError as exc:
+            failure = build_validation_error(text, exc, lambda t: _scrub(t, secrets))
+        # Raised outside ``except`` so the raw error is not kept as context.
+        raise failure from failure.cause
     if response.status_code == 405:
         raise MaintenanceError("Scheduled maintenance.", None)
     try:
-        error = LoginError.model_validate_json(response.text)
+        error = LoginError.model_validate_json(text)
     except ValidationError:
+        error = None
+    if error is None:
         raise DeGiroHTTPError(
             status_code=response.status_code,
             url=url,
-            response_text=response.text,
-        ) from None
+            response_text=_scrub(text, secrets),
+        )
     _raise_login_error(
         error,
         status_code=response.status_code,
         is_in_app_poll=url.endswith("/in-app"),
     )
+
+
+def _may_be_secret(key: object, value: object) -> bool:
+    if not isinstance(value, str) or len(value) >= 6:
+        return True
+    return any(tok in str(key).lower() for tok in _SECRET_KEY_TOKENS)
+
+
+def _token_secrets(tokens: object) -> list[str]:
+    """Collect token values from ``userTokens``, whatever shape it has."""
+    if isinstance(tokens, str):
+        return [tokens]
+    if isinstance(tokens, list):
+        return [secret for item in tokens for secret in _token_secrets(item)]
+    if isinstance(tokens, dict):
+        return [
+            secret
+            for key, value in tokens.items()
+            if _may_be_secret(key, value)
+            for secret in _token_secrets(value)
+        ]
+    return []
+
+
+def _collect_auth_secrets(
+    credentials: Credentials,
+    device: RememberedDevice | None,
+    *,
+    generated_otp: str | None = None,
+) -> list[str]:
+    secrets: list[str] = [_unwrap_secret(credentials.password)]
+    if credentials.one_time_password:
+        secrets.append(_unwrap_secret(credentials.one_time_password))
+    if generated_otp:
+        secrets.append(generated_otp)
+    if credentials.in_app_token:
+        secrets.append(_unwrap_secret(credentials.in_app_token))
+    if device is not None:
+        if device.device_id:
+            secrets.append(device.device_id)
+        secrets.extend(_token_secrets(device.user_tokens))
+        secrets.extend(v for v in device.device_cookies.values() if v)
+    return secrets
+
+
+def _collect_session_cookie_secrets(http_session: requests.Session) -> list[str]:
+    return [
+        cookie.value
+        for cookie in degiro_cookies(http_session)
+        if cookie.value
+        and (
+            cookie.name == "JSESSIONID" or cookie.name.startswith(DEVICE_COOKIE_PREFIX)
+        )
+    ]
+
+
+def _set_device_cookies(
+    http_session: requests.Session, device: RememberedDevice | None
+) -> None:
+    device_cookies = device.device_cookies if device is not None else {}
+    for name, value in device_cookies.items():
+        http_session.cookies.set(name, value, domain=DEGIRO_DOMAIN, path="/")
+
+
+@contextmanager
+def _login_http_session(
+    http_session: requests.Session | None, device: RememberedDevice | None
+) -> Iterator[requests.Session]:
+    """Yield a session with the device cookies: a temporary one, or the caller's.
+
+    The caller's cookies are put back if the login fails.
+    """
+    if http_session is None:
+        owned = build_http_session()
+        try:
+            _set_device_cookies(owned, device)
+            yield owned
+        finally:
+            owned.close()
+        return
+    cookie_snapshot = [copy.copy(c) for c in degiro_cookies(http_session)]
+    try:
+        _set_device_cookies(http_session, device)
+        yield http_session
+    except BaseException:
+        _restore_degiro_cookies(http_session, cookie_snapshot)
+        raise
 
 
 def authenticate(
@@ -120,55 +227,51 @@ def authenticate(
     fetch_int_account: bool = True,
 ) -> TradingSession:
     """Perform network authentication and return a pure TradingSession."""
-    owns_http_session = http_session is None
-    active_http_session = (
-        http_session if http_session is not None else build_http_session()
-    )
-    cookie_snapshot = (
-        None if owns_http_session else _snapshot_cookies(active_http_session)
-    )
-    try:
-        device_cookies = device.device_cookies if device is not None else {}
-        for name, value in device_cookies.items():
-            active_http_session.cookies.set(
-                name,
-                value,
-                domain=DEGIRO_DOMAIN,
-                path="/",
-            )
-
+    with _login_http_session(http_session, device) as active_http_session:
         url, payload = _prepare_login(credentials, device=device)
-        headers = (
-            None if owns_http_session else _missing_default_headers(active_http_session)
+        secrets = _collect_auth_secrets(
+            credentials, device, generated_otp=payload.get("oneTimePassword")
         )
-        try:
-            response = active_http_session.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=request_timeout,
-            )
-        except requests.RequestException as exc:
-            raise DeGiroTransportError(str(exc), exc) from exc
-
-        session_id = _parse_login_response(response, url=url)
-
+        response = _post(
+            active_http_session,
+            url,
+            secrets=secrets,
+            json=payload,
+            headers=(
+                None
+                if http_session is None
+                else _missing_default_headers(active_http_session)
+            ),
+            timeout=request_timeout,
+        )
+        session_id = _parse_login_response(response, url=url, secrets=secrets)
         int_account = credentials.int_account
         if int_account is None and fetch_int_account:
             int_account = _resolve_int_account(
-                active_http_session,
-                session_id,
-                request_timeout=request_timeout,
+                active_http_session, session_id, request_timeout=request_timeout
             )
-
         return TradingSession(session_id=session_id, int_account=int_account)
-    except BaseException:
-        if not owns_http_session:
-            _restore_cookies(active_http_session, cookie_snapshot)
-        raise
-    finally:
-        if owns_http_session:
-            active_http_session.close()
+
+
+def _parse_user_tokens(text: str) -> Any:
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise TypeError(f"Expected JSON object, got {type(payload).__name__}")
+    data = payload.get("data", payload)
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected JSON object in 'data', got {type(data).__name__}")
+    user_tokens = data.get("userTokens") or data.get("tokens")
+    if not user_tokens:
+        raise DeGiroAuthError("remember_device returned no user tokens.")
+    return user_tokens
+
+
+def _collect_device_cookies(http_session: requests.Session) -> dict[str, str]:
+    return {
+        cookie.name: cookie.value
+        for cookie in degiro_cookies(http_session)
+        if cookie.name.startswith(DEVICE_COOKIE_PREFIX) and cookie.value
+    }
 
 
 def remember_device(
@@ -178,64 +281,38 @@ def remember_device(
 ) -> RememberedDevice:
     """Ask DEGIRO to remember this device using the cookies on the login session."""
     headers = _missing_default_headers(http_session)
+    cookie_secrets = _collect_session_cookie_secrets(http_session)
+    response = _post(
+        http_session,
+        urls.REMEMBER_ME,
+        secrets=cookie_secrets,
+        headers=headers,
+        timeout=request_timeout,
+    )
+    text = decode_response_text(response)
+    raise_for_status(
+        response.status_code,
+        url=urls.REMEMBER_ME,
+        read_text=lambda: _scrub(text, cookie_secrets),
+    )
+    device_cookies = _collect_device_cookies(http_session)
+    user_tokens = None
     try:
-        response = http_session.post(
-            urls.REMEMBER_ME,
-            headers=headers,
-            timeout=request_timeout,
-        )
-    except requests.RequestException as exc:
-        raise DeGiroTransportError(str(exc), exc) from exc
-
-    if response.status_code == 401:
-        raise SessionExpiredError(
-            "DEGIRO session expired.",
-            status_code=response.status_code,
-            response_text=response.text,
-        )
-    if not response.ok:
-        raise DeGiroHTTPError(
-            status_code=response.status_code,
-            url=urls.REMEMBER_ME,
-            response_text=response.text,
-        )
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise DeGiroValidationError(raw_data=response.text, cause=exc) from exc
-    if not isinstance(payload, dict):
-        raise DeGiroValidationError(
-            raw_data=response.text,
-            cause=TypeError(f"Expected JSON object, got {type(payload).__name__}"),
-        )
-    data = payload.get("data", payload)
-    if not isinstance(data, dict):
-        raise DeGiroValidationError(
-            raw_data=response.text,
-            cause=TypeError(
-                f"Expected JSON object in 'data', got {type(data).__name__}"
-            ),
-        )
-    user_tokens = data.get("userTokens") or data.get("tokens") or []
-    device_cookies = {
-        cookie.name: cookie.value
-        for cookie in http_session.cookies
-        if _is_degiro_cookie_domain(cookie.domain)
-        and cookie.name.startswith(DEVICE_COOKIE_PREFIX)
-        and cookie.value
-    }
-    if not user_tokens:
-        raise DeGiroAuthError("remember_device returned no user tokens.")
-
-    try:
+        user_tokens = _parse_user_tokens(text)
         return RememberedDevice(
             user_tokens=user_tokens,
             device_cookies=device_cookies,
             device_id=device_cookies.get("deviceUUID"),
         )
-    except ValidationError as exc:
-        raise DeGiroValidationError(raw_data=response.text, cause=exc) from exc
+    except (TypeError, ValueError) as exc:
+        secrets = [
+            *cookie_secrets,
+            *device_cookies.values(),
+            *_token_secrets(user_tokens),
+        ]
+        failure = build_validation_error(text, exc, lambda t: _scrub(t, secrets))
+    # Raised outside ``except`` so the raw error is not kept as context.
+    raise failure from failure.cause
 
 
 def logout(
@@ -244,11 +321,16 @@ def logout(
     http_session: requests.Session | None = None,
     request_timeout: float = 30.0,
 ) -> bool:
-    """Terminate an active DEGIRO session without involving TradingClient."""
+    """Terminate an active DEGIRO session without involving TradingClient.
+
+    Return True once the session is closed, including when it had already expired.
+    Any other failure raises a ``DeGiroError``; this never returns False.
+    """
     transport = TradingTransport(
         trading_session,
         http_session=http_session,
         request_timeout=request_timeout,
+        _clear_session_cookies=False,
     )
     try:
         res = transport.request(
@@ -256,7 +338,9 @@ def logout(
             urls.LOGOUT,
             auth=AuthMode.JSESSIONID_PATH,
         )
-        return 200 <= res.status_code < 300
+        return res.is_success
+    except SessionExpiredError:
+        return True
     finally:
         transport.close()
 
@@ -270,13 +354,13 @@ def _prepare_login(
     in_app_token: str | None = None
     if credentials.one_time_password is not None:
         url = f"{urls.LOGIN}/totp"
-        otp = str(credentials.one_time_password)
+        otp = _unwrap_secret(credentials.one_time_password)
     elif credentials.totp_secret_key is not None:
         url = f"{urls.LOGIN}/totp"
         otp = pyotp.TOTP(_unwrap_secret(credentials.totp_secret_key)).now()
     elif credentials.in_app_token is not None:
         url = f"{urls.LOGIN}/in-app"
-        in_app_token = credentials.in_app_token
+        in_app_token = _unwrap_secret(credentials.in_app_token)
     else:
         url = urls.LOGIN
 
@@ -305,41 +389,24 @@ def _raise_login_error(
     status_code: int | None = None,
     is_in_app_poll: bool = False,
 ) -> NoReturn:
+    details: dict[str, Any] = {
+        "status_code": status_code,
+        "response_text": error.error or "",
+        "error_details": error,
+    }
     if error.captcha_required:
-        raise CaptchaRequiredError(
-            "Captcha required.",
-            error,
-            status_code=status_code,
-            response_text=error.error or "",
-        )
+        raise CaptchaRequiredError("Captcha required.", **details)
     if error.status == 6:
-        raise TwoFactorRequiredError(
-            "2FA OTP required.",
-            error,
-            status_code=status_code,
-            response_text=error.error or "",
-        )
+        raise TwoFactorRequiredError("2FA OTP required.", **details)
     if error.status == 12:
         raise InAppApprovalRequiredError(
             "Approve login in the DEGIRO app.",
             in_app_token=error.in_app_token,
-            status_code=status_code,
-            response_text=error.error or "",
-            error_details=error,
+            **details,
         )
     if is_in_app_poll and error.status == 3:
-        raise InAppApprovalPendingError(
-            "Waiting for in-app login approval.",
-            status_code=status_code,
-            response_text=error.error or "",
-            error_details=error,
-        )
-    raise DeGiroAuthError(
-        error.status_text or "Login refused.",
-        status_code=status_code,
-        response_text=error.error or "",
-        error_details=error,
-    )
+        raise InAppApprovalPendingError("Waiting for in-app login approval.", **details)
+    raise DeGiroAuthError(error.status_text or "Login refused.", **details)
 
 
 def _resolve_int_account(
@@ -352,6 +419,7 @@ def _resolve_int_account(
         TradingSession(session_id=session_id),
         http_session=http_session,
         request_timeout=request_timeout,
+        _clear_session_cookies=False,
     )
     res = transport.request(
         "GET",
@@ -360,14 +428,7 @@ def _resolve_int_account(
     )
     payload = res.json()
     try:
-        int_account = payload["data"]["intAccount"]
-    except (KeyError, TypeError) as exc:
-        raise DeGiroValidationError(raw_data=res.text, cause=exc) from exc
-    if not isinstance(int_account, int) or isinstance(int_account, bool):
-        raise DeGiroValidationError(
-            raw_data=res.text,
-            cause=TypeError(
-                f"Expected int intAccount, got {type(int_account).__name__}"
-            ),
-        )
-    return int_account
+        return require_positive_int(payload["data"]["intAccount"], name="intAccount")
+    except (KeyError, TypeError, ValueError) as exc:
+        failure = res.validation_error(exc)
+    raise failure from failure.cause

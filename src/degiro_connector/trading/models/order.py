@@ -1,10 +1,19 @@
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from degiro_connector.core.models.base import DateRangeRequest, DeGiroModel
+from degiro_connector.core.models.base import (
+    DateRangeRequest,
+    DeGiroModel,
+    DeGiroRequest,
+    ListOrNull,
+    NonBlankStr,
+    NotBool,
+    PositiveFloat,
+    PositiveInt,
+)
 
 
 class Action(str, Enum):
@@ -26,51 +35,53 @@ class TimeType(int, Enum):
     UNKNOWN_2 = 2
 
 
-OrderTimeType = Literal[TimeType.GOOD_TILL_DAY, TimeType.GOOD_TILL_CANCELED]
+OrderTimeType = Annotated[
+    Literal[TimeType.GOOD_TILL_DAY, TimeType.GOOD_TILL_CANCELED], NotBool
+]
 
 
-class _BaseOrderRequest(DeGiroModel):
+class _BaseOrderRequest(DeGiroRequest):
+    """Sizes and prices are sent with the shortest decimals that identify the float.
+
+    Compute with ``Decimal`` and pass ``float(value)``: in floats, ``0.1 + 0.2`` is
+    ``0.30000000000000004`` and would be sent that way.
+    """
+
     buy_sell: Action
-    product_id: int = Field(gt=0)
-    size: float = Field(gt=0)
+    product_id: PositiveInt
+    size: PositiveFloat
     time_type: OrderTimeType
-
-    def to_payload(self, *, exclude: set[str] | None = None) -> dict[str, Any]:
-        return super().to_payload(exclude=exclude)
 
 
 class LimitOrder(_BaseOrderRequest):
-    order_type: Literal[OrderType.LIMIT] = OrderType.LIMIT
-    price: float = Field(gt=0)
+    order_type: Annotated[Literal[OrderType.LIMIT], NotBool] = OrderType.LIMIT
+    price: PositiveFloat
 
 
 class MarketOrder(_BaseOrderRequest):
-    order_type: Literal[OrderType.MARKET] = OrderType.MARKET
+    order_type: Annotated[Literal[OrderType.MARKET], NotBool] = OrderType.MARKET
 
 
 class StopLimitOrder(_BaseOrderRequest):
-    order_type: Literal[OrderType.STOP_LIMIT] = OrderType.STOP_LIMIT
-    price: float = Field(gt=0)
-    stop_price: float = Field(gt=0)
+    order_type: Annotated[Literal[OrderType.STOP_LIMIT], NotBool] = OrderType.STOP_LIMIT
+    price: PositiveFloat
+    stop_price: PositiveFloat
 
 
 class StopLossOrder(_BaseOrderRequest):
-    order_type: Literal[OrderType.STOP_LOSS] = OrderType.STOP_LOSS
-    stop_price: float = Field(gt=0)
+    order_type: Annotated[Literal[OrderType.STOP_LOSS], NotBool] = OrderType.STOP_LOSS
+    stop_price: PositiveFloat
 
 
 OrderRequest = LimitOrder | MarketOrder | StopLimitOrder | StopLossOrder
 
 
 class _CheckedOrderMixin(DeGiroModel):
-    confirmation_id: str = Field(min_length=1)
+    """Frozen: what ``confirm()`` sends is exactly what DEGIRO checked."""
 
-    @field_validator("confirmation_id")
-    @classmethod
-    def _validate_confirmation_id(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("confirmation_id must not be blank.")
-        return value
+    model_config = ConfigDict(frozen=True)
+
+    confirmation_id: NonBlankStr
 
     def to_payload(self, *, exclude: set[str] | None = None) -> dict[str, Any]:
         merged = (
@@ -103,21 +114,26 @@ CheckedOrder = (
 )
 
 
+_CHECKED_ORDERS: dict[type[OrderRequest], type[CheckedOrder]] = {
+    LimitOrder: CheckedLimitOrder,
+    MarketOrder: CheckedMarketOrder,
+    StopLimitOrder: CheckedStopLimitOrder,
+    StopLossOrder: CheckedStopLossOrder,
+}
+
+
 def bind_checked_order(confirmation_id: str, order: OrderRequest) -> CheckedOrder:
     """Bind a DEGIRO ``confirmation_id`` to the checked order request."""
-    data = order.model_dump()
-    if isinstance(order, LimitOrder):
-        return CheckedLimitOrder(confirmation_id=confirmation_id, **data)
-    if isinstance(order, MarketOrder):
-        return CheckedMarketOrder(confirmation_id=confirmation_id, **data)
-    if isinstance(order, StopLimitOrder):
-        return CheckedStopLimitOrder(confirmation_id=confirmation_id, **data)
-    return CheckedStopLossOrder(confirmation_id=confirmation_id, **data)
+    for order_cls, checked_cls in _CHECKED_ORDERS.items():
+        if isinstance(order, order_cls):
+            fields = order.model_dump(exclude={"confirmation_id"})
+            return checked_cls(confirmation_id=confirmation_id, **fields)
+    raise TypeError(f"Unsupported order type: {type(order).__name__}.")
 
 
 class _CheckingWireResponse(DeGiroModel):
     auto_fx_conversion_rate: float | None = Field(default=None)
-    confirmation_id: str
+    confirmation_id: NonBlankStr
     free_space_new: float | None = Field(default=None)
     response_datetime: datetime | None = Field(default=None)
     request_duration: timedelta | None = Field(default=None)
@@ -151,25 +167,27 @@ class ConfirmationWrapper(BaseModel):
 
 
 class HistoryItem(DeGiroModel):
+    """One order; an order or time type unknown to this library is kept as an int."""
+
     buysell: Literal["B", "S"]
     created: datetime
-    current_traded_size: int
+    current_traded_size: int | float
     active: bool
     last: datetime
     order_id: str | None = Field(default=None)
-    order_time_type_id: TimeType
-    order_type_id: OrderType
-    price: float
+    order_time_type_id: TimeType | int = Field(union_mode="left_to_right")
+    order_type_id: OrderType | int = Field(union_mode="left_to_right")
+    price: float | None = Field(default=None)
     product_id: int
-    size: int
+    size: int | float
     status: str
-    stop_price: float
-    total_traded_size: int
+    stop_price: float | None = Field(default=None)
+    total_traded_size: int | float
     type: str
 
 
 class History(DeGiroModel):
-    data: list[HistoryItem] = Field(default_factory=list)
+    data: ListOrNull[HistoryItem] = Field(default_factory=list)
 
 
 class HistoryRequest(DateRangeRequest):

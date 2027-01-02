@@ -8,6 +8,7 @@ Run with credentials loaded from `.env` (or `--session-id` / `--username` +
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date, timedelta
 
 import pytest
@@ -64,9 +65,13 @@ def test_company_logo() -> None:
     assert logo.extension.startswith(".")
 
 
-def test_account_metadata(trading_client: TradingClient) -> None:
+def test_account_metadata(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     config = trading_client.account.get_config()
+    sleep_network_delay()
     details = trading_client.account.get_client_details()
+    sleep_network_delay()
     info = trading_client.account.get_info()
 
     assert isinstance(config, dict) and config
@@ -74,13 +79,16 @@ def test_account_metadata(trading_client: TradingClient) -> None:
     assert isinstance(info, dict) and info
 
 
-def test_account_overview_and_update(trading_client: TradingClient) -> None:
+def test_account_overview_and_update(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     today = date.today()
     overview = trading_client.account.get_overview(
         OverviewRequest(from_date=today - timedelta(days=30), to_date=today)
     )
     assert isinstance(overview, AccountOverview)
 
+    sleep_network_delay()
     snapshot = trading_client.account.get_update(
         [
             UpdateRequest(option=UpdateOption.PORTFOLIO, last_updated=0),
@@ -90,12 +98,16 @@ def test_account_overview_and_update(trading_client: TradingClient) -> None:
     assert isinstance(snapshot, AccountSnapshot)
 
 
-def test_portfolio_read(trading_client: TradingClient) -> None:
+def test_portfolio_read(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     today = date.today()
-    values = trading_client.portfolio.get_value(
-        PortfolioValueRequest(period=Period.YTD)
-    )
-    assert isinstance(values, list)
+    for period in Period:
+        values = trading_client.portfolio.get_value(
+            PortfolioValueRequest(period=period)
+        )
+        assert isinstance(values, list)
+        sleep_network_delay()
 
     transactions = trading_client.portfolio.get_transactions_history(
         TransactionHistoryRequest(
@@ -117,31 +129,41 @@ def test_orders_history(trading_client: TradingClient) -> None:
     assert isinstance(history, OrderHistory)
 
 
-def test_products_search_and_info(trading_client: TradingClient) -> None:
+def test_products_search_and_info(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     batch = trading_client.products.search(LookupRequest(search_text="APPLE", limit=5))
     assert isinstance(batch, ProductBatch)
     assert batch.products
 
+    sleep_network_delay()
     info = trading_client.products.get_info([APPLE_PRODUCT_ID])
     assert isinstance(info, ProductInfo)
     assert APPLE_PRODUCT_ID in info.data
 
+    sleep_network_delay()
     config = trading_client.products.get_config()
     assert isinstance(config, dict) and config
 
 
-def test_company_profile_and_ratios(trading_client: TradingClient) -> None:
+def test_company_profile_and_ratios(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     profile = trading_client.company.get_profile(APPLE_ISIN)
+    sleep_network_delay()
     ratios = trading_client.company.get_ratios(APPLE_ISIN)
 
     assert isinstance(profile, CompanyProfile)
     assert isinstance(ratios, CompanyRatios)
 
 
-def test_news_latest_and_company(trading_client: TradingClient) -> None:
+def test_news_latest_and_company(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     latest = trading_client.news.get_latest(
         LatestRequest(languages="en", limit=5, offset=0)
     )
+    sleep_network_delay()
     by_company = trading_client.news.get_by_company(
         NewsRequest(isin=APPLE_ISIN, languages="en", limit=5)
     )
@@ -150,16 +172,22 @@ def test_news_latest_and_company(trading_client: TradingClient) -> None:
     assert isinstance(by_company, NewsBatch)
 
 
-def test_favorites_and_notes_read(trading_client: TradingClient) -> None:
+def test_favorites_and_notes_read(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     favorites = trading_client.favorites.get()
+    sleep_network_delay()
     notes = trading_client.notes.get(APPLE_PRODUCT_ID)
 
     assert isinstance(favorites, FavoriteBatch)
     assert isinstance(notes, NoteBatch)
 
 
-def test_securities_lending_read(trading_client: TradingClient) -> None:
+def test_securities_lending_read(
+    trading_client: TradingClient, sleep_network_delay: Callable[[], float]
+) -> None:
     status = trading_client.securities_lending.get_status()
+    sleep_network_delay()
     report_date = trading_client.securities_lending.get_report_date()
 
     assert isinstance(status, SecuritiesLending)

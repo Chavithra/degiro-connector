@@ -1,33 +1,30 @@
-"""Root Cyclopts app wiring setup, config, auth, schema, and reflected services."""
+"""Root Cyclopts shell wiring neutral formatting flags and sibling namespaces."""
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import Annotated, Literal
+import sys
+from typing import Annotated, Any
 
 import cyclopts
 from cyclopts import Parameter
 
-from degiro_connector.cli.auth import auth_app
-from degiro_connector.cli.config import config_app, run_setup
-from degiro_connector.cli.output import emit_error, emit_result
-from degiro_connector.cli.reflect import (
-    CommandSpec,
-    build_schema_output,
-    build_service_apps,
-    invoke_command_with_json,
-    resolve_command_spec,
+from degiro_connector.cli.base import (
+    build_base_context,
+    drop_separator,
+    new_app,
+    reset_base_context,
+    set_base_context,
+    with_help_formatter,
 )
-from degiro_connector.cli.runtime import (
-    build_context,
-    get_context,
-    reset_context,
-    set_context,
-)
+from degiro_connector.cli.output import emit_error
+from degiro_connector.cli.quotecast import build_quotecast_app
+from degiro_connector.cli.trading import build_trading_app
 
-_META_ONLY_VALUE_FLAGS: frozenset[str] = frozenset(
+_ROOT_META_ONLY_VALUE_FLAGS: frozenset[str] = frozenset(
     {
         "--out",
         "--query",
@@ -37,145 +34,218 @@ _META_ONLY_VALUE_FLAGS: frozenset[str] = frozenset(
         "--json",
         "--config-dir",
         "--config",
-        "--credentials-file",
-        "--device-file",
-        "--session-file",
     }
 )
-_META_ONLY_BOOL_FLAGS: frozenset[str] = frozenset(
+_ROOT_META_ONLY_BOOL_FLAGS: frozenset[str] = frozenset(
     {
         "--no-header",
         "--no-no-header",
     }
 )
-_SETUP_VALUE_FLAGS: frozenset[str] = frozenset(
+_ROOT_META_BOOL_FLAGS: frozenset[str] = _ROOT_META_ONLY_BOOL_FLAGS | frozenset(
     {
-        "--timeout",
-        "--allowlist",
-        "--output",
-        "--csv-delimiter",
-        "--username",
-        "--import-credentials",
-        "--session-id",
-        "--int-account",
+        "--pretty-json",
+        "--no-pretty-json",
+        "--rich-help",
+        "--no-rich-help",
     }
 )
-_META_VALUE_FLAGS: frozenset[str] = _META_ONLY_VALUE_FLAGS | (
-    _SETUP_VALUE_FLAGS - {"--username", "--import-credentials"}
+_ROOT_SHARED_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--timeout",
+        "--output",
+        "--csv-delimiter",
+    }
+)
+_ROOT_META_VALUE_FLAGS: frozenset[str] = (
+    _ROOT_META_ONLY_VALUE_FLAGS | _ROOT_SHARED_VALUE_FLAGS
+)
+_TRADING_META_ONLY_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--credentials-file",
+        "--device-file",
+        "--session-file",
+    }
+)
+_TRADING_SETUP_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--allowlist",
+        "--session-id",
+        "--int-account",
+        "--username",
+        "--import-credentials",
+    }
+)
+_TRADING_META_VALUE_FLAGS: frozenset[str] = _TRADING_META_ONLY_VALUE_FLAGS | (
+    _TRADING_SETUP_VALUE_FLAGS - {"--username", "--import-credentials"}
+)
+_QUOTECAST_META_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--quotecast-file",
+        "--user-token",
+    }
 )
 _META_STOP_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--version"})
 
 
-def _partition_setup_args(args: Sequence[str]) -> list[str]:
-    """Keep ``setup`` flags out of ``app.meta`` across Cyclopts 4.x and 5.x.
+@dataclass(frozen=True)
+class _SetupFlags:
+    """Flags with a value that a namespace accepts around ``config-setup``."""
 
-    ``setup`` defines persistent defaults (``--timeout``, ``--output``,
-    ``--allowlist``, ``--session-id``, etc.) that intentionally share names
-    with global ``app.meta`` flags. Cyclopts 5.x defers overlapping flags to
-    the subcommand, whereas Cyclopts 4.x (installed on Python 3.10) consumes
-    them in ``app.meta``. Partitioning around ``--`` preserves identical
-    behavior on all supported Cyclopts versions.
-    """
+    meta: frozenset[str]
+    """Before ``config-setup``."""
+    meta_only: frozenset[str]
+    """After it too, still meant for the namespace: never saved as a setting."""
+    setup: frozenset[str] = frozenset()
+    """After it, meant for the command itself."""
+
+
+_SETUP_FLAGS: dict[str, _SetupFlags] = {
+    "trading": _SetupFlags(
+        meta=_TRADING_META_VALUE_FLAGS,
+        meta_only=_TRADING_META_ONLY_VALUE_FLAGS,
+        setup=_TRADING_SETUP_VALUE_FLAGS,
+    ),
+    "quotecast": _SetupFlags(
+        meta=_QUOTECAST_META_VALUE_FLAGS,
+        meta_only=_QUOTECAST_META_VALUE_FLAGS,
+    ),
+}
+
+
+def _consume_opt(
+    args: Sequence[str],
+    idx: int,
+    value_flags: frozenset[str],
+) -> tuple[list[str], int]:
+    token = args[idx]
+    flag = token.split("=", 1)[0]
+    if "=" not in token and flag in value_flags and idx + 1 < len(args):
+        return [token, args[idx + 1]], idx + 2
+    return [token], idx + 1
+
+
+def _scan_root_prefix(args: Sequence[str]) -> int | None:
     idx = 0
     n = len(args)
     while idx < n:
         token = args[idx]
         if token == "--" or token in _META_STOP_FLAGS:
-            return list(args)
+            return None
+        if not token.startswith("-"):
+            break
+        _, idx = _consume_opt(args, idx, _ROOT_META_VALUE_FLAGS)
+    return idx if idx < n and args[idx] in _SETUP_FLAGS else None
+
+
+def _scan_namespace_prefix(
+    args: Sequence[str],
+    idx: int,
+    flags: _SetupFlags,
+    root_meta_args: list[str],
+) -> tuple[list[str], int] | None:
+    namespace_args: list[str] = []
+    n = len(args)
+    while idx < n:
+        token = args[idx]
+        if token == "--" or token in _META_STOP_FLAGS:
+            return None
         if not token.startswith("-"):
             break
         flag = token.split("=", 1)[0]
-        idx += 2 if ("=" not in token and flag in _META_VALUE_FLAGS) else 1
+        if flag in _ROOT_META_VALUE_FLAGS:
+            chunk, idx = _consume_opt(args, idx, _ROOT_META_VALUE_FLAGS)
+            root_meta_args.extend(chunk)
+        elif flag in _ROOT_META_BOOL_FLAGS:
+            root_meta_args.append(token)
+            idx += 1
+        else:
+            chunk, idx = _consume_opt(args, idx, flags.meta)
+            namespace_args.extend(chunk)
+    if idx >= n or args[idx] != "config-setup":
+        return None
+    return namespace_args, idx
 
-    if idx >= n or args[idx] != "setup":
-        return list(args)
 
-    meta_args = list(args[:idx])
-    setup_args = ["setup"]
-    idx += 1
+def _partition_setup_tail(
+    args: Sequence[str],
+    idx: int,
+    flags: _SetupFlags,
+    root_meta_args: list[str],
+    namespace_args: list[str],
+) -> list[str] | None:
+    setup_args = ["config-setup"]
+    setup_flags = _ROOT_SHARED_VALUE_FLAGS | flags.setup
+    n = len(args)
     while idx < n:
         token = args[idx]
         if token == "--":
             setup_args.extend(args[idx:])
             break
+        if token in _META_STOP_FLAGS:
+            return None
         flag = token.split("=", 1)[0]
-        has_eq = "=" in token
-        if flag in _META_ONLY_VALUE_FLAGS:
-            meta_args.append(token)
-            if not has_eq and idx + 1 < n:
-                meta_args.append(args[idx + 1])
-                idx += 2
-            else:
-                idx += 1
-        elif flag in _META_ONLY_BOOL_FLAGS:
-            meta_args.append(token)
+        if flag in _ROOT_META_ONLY_VALUE_FLAGS:
+            chunk, idx = _consume_opt(args, idx, _ROOT_META_ONLY_VALUE_FLAGS)
+            root_meta_args.extend(chunk)
+        elif flag in _ROOT_META_ONLY_BOOL_FLAGS:
+            root_meta_args.append(token)
             idx += 1
-        elif flag in _SETUP_VALUE_FLAGS:
-            setup_args.append(token)
-            if not has_eq and idx + 1 < n:
-                setup_args.append(args[idx + 1])
-                idx += 2
-            else:
-                idx += 1
+        elif flag in flags.meta_only:
+            chunk, idx = _consume_opt(args, idx, flags.meta_only)
+            namespace_args.extend(chunk)
+        elif flag in setup_flags:
+            chunk, idx = _consume_opt(args, idx, setup_flags)
+            setup_args.extend(chunk)
         else:
             setup_args.append(token)
             idx += 1
+    return setup_args
 
-    return [*meta_args, "--", *setup_args]
+
+def _partition_setup_args(args: Sequence[str]) -> list[str]:
+    """Keep ``config-setup`` flags out of the root and namespace ``meta`` apps.
+
+    Partitioning around ``--`` ensures identical flag behavior across
+    Cyclopts 4.x (Python 3.10) and Cyclopts 5.x (Python 3.11+).
+    """
+    namespace_idx = _scan_root_prefix(args)
+    if namespace_idx is None:
+        return list(args)
+    namespace = args[namespace_idx]
+    flags = _SETUP_FLAGS[namespace]
+    root_meta_args = list(args[:namespace_idx])
+    scanned = _scan_namespace_prefix(args, namespace_idx + 1, flags, root_meta_args)
+    if scanned is None:
+        return list(args)
+    namespace_args, setup_idx = scanned
+    setup_args = _partition_setup_tail(
+        args, setup_idx + 1, flags, root_meta_args, namespace_args
+    )
+    if setup_args is None:
+        return list(args)
+    return [*root_meta_args, "--", namespace, *namespace_args, "--", *setup_args]
 
 
-def build_app() -> tuple[cyclopts.App, dict[tuple[str, ...], CommandSpec]]:
+def build_app() -> tuple[cyclopts.App, dict[tuple[str, ...], Any]]:
     """Construct the root ``degiro-connector`` Cyclopts application."""
-    help_formatter: Literal["default", "plain"] = (
-        "default" if sys.stdout.isatty() else "plain"
-    )
-    app = cyclopts.App(
-        name="degiro-connector",
-        help="Typed CLI for DEGIRO Trading services.",
-        exit_on_error=False,
-        print_error=False,
-        result_action="return_value",
-        help_formatter=help_formatter,
+    app = new_app(
+        "degiro-connector", "Typed CLI for DEGIRO Trading and Quotecast services."
     )
 
-    service_apps, catalog = build_service_apps()
+    trading_app, trading_catalog = build_trading_app()
+    quotecast_app, quotecast_catalog = build_quotecast_app()
+    catalog: dict[tuple[str, ...], Any] = {
+        **{("trading", *path): spec for path, spec in trading_catalog.items()},
+        **{("quotecast", *path): spec for path, spec in quotecast_catalog.items()},
+    }
 
-    app.command(run_setup, name="setup")
-
-    @app.command(name="schema")
-    def schema_cmd(target: str | None = None) -> None:
-        """Emit command index or Pydantic JSON Schema for one command."""
-        ctx = get_context()
-        data = build_schema_output(
-            catalog,
-            target,
-            query_presets_file=ctx.query_presets_file,
-        )
-        emit_result(
-            data,
-            ctx=ctx,
-            command_id="schema",
-            default_format="json" if target is not None else None,
-        )
-
-    app.command(config_app)
-    app.command(auth_app)
-    for svc_app in service_apps:
-        app.command(svc_app)
+    app.command(trading_app.meta, name="trading")
+    app.command(quotecast_app.meta, name="quotecast")
 
     @app.meta.default
     def meta(
         *tokens: Annotated[str, Parameter(show=False, allow_leading_hyphen=True)],
-        allowlist: Annotated[
-            str | None,
-            Parameter(
-                help=(
-                    "Operation allowlist preset(s), comma-separated (default: all). "
-                    "Choices: all, read-only, read, order-check, workspace-write, "
-                    "trade, no-trades."
-                ),
-            ),
-        ] = None,
         out: Annotated[
             Path | None,
             Parameter(help="Write output to file path instead of stdout."),
@@ -195,15 +265,13 @@ def build_app() -> tuple[cyclopts.App, dict[tuple[str, ...], CommandSpec]]:
             Parameter(
                 help=(
                     "Named JMESPath query preset for the command "
-                    "(e.g. portfolio, summary, full)."
+                    "(e.g. portfolio, summary, price, ohlc)."
                 ),
             ),
         ] = None,
         query_presets_file: Annotated[
             Path | None,
-            Parameter(
-                help="Path to optional user query_presets.json file.",
-            ),
+            Parameter(help="Path to optional user query_presets.json file."),
         ] = None,
         columns: Annotated[
             str | None,
@@ -229,42 +297,22 @@ def build_app() -> tuple[cyclopts.App, dict[tuple[str, ...], CommandSpec]]:
             bool | None,
             Parameter(help="Use Rich styling for --help in terminals."),
         ] = None,
-        auto_login: Annotated[
-            bool | None,
-            Parameter(
-                help=(
-                    "Automatically log in and save session.json when no active "
-                    "session exists (use --no-auto-login to require an existing "
-                    "session)."
-                ),
-            ),
-        ] = None,
         json_payload: Annotated[
             str | None,
             Parameter(
                 name="--json",
                 help="Pass JSON payload directly (inline, @file, or '-').",
+                allow_leading_hyphen=True,  # Cyclopts 4 rejects a bare '-'.
             ),
         ] = None,
         config_dir: Path | None = None,
         config: Path | None = None,
-        credentials_file: Path | None = None,
-        device_file: Path | None = None,
-        session_file: Path | None = None,
-        session_id: str | None = None,
-        int_account: int | None = None,
         timeout: float | None = None,
     ) -> None:
-        ctx = build_context(
+        base_ctx = build_base_context(
             config_dir=config_dir,
             config_file=config,
-            credentials_file=credentials_file,
-            device_file=device_file,
-            session_file=session_file,
             query_presets_file=query_presets_file,
-            session_id=session_id,
-            int_account=int_account,
-            allowlist=allowlist,
             out=out,
             output=output,
             query=query,
@@ -274,66 +322,74 @@ def build_app() -> tuple[cyclopts.App, dict[tuple[str, ...], CommandSpec]]:
             no_header=no_header,
             pretty_json=pretty_json,
             rich_help=rich_help,
-            auto_login=auto_login,
             json_payload=json_payload,
             timeout=timeout,
         )
-        prev_app_formatter = app.help_formatter
-        prev_meta_formatter = app.meta.help_formatter
-        token = set_context(ctx)
-        sub_tokens = tokens[1:] if tokens and tokens[0] == "--" else tokens
+        token = set_base_context(base_ctx)
+        sub_tokens = drop_separator(tokens)
         try:
-            if not ctx.rich_help or not sys.stdout.isatty():
-                app.help_formatter = "plain"
-                app.meta.help_formatter = "plain"
-            if ctx.json_payload is not None:
-                if not sub_tokens:
-                    raise ValueError("--json requires a target command.")
-                spec = resolve_command_spec(catalog, sub_tokens)
-                if spec is None:
-                    prefix = next(
-                        (sub_tokens[:n] for n in (3, 2) if sub_tokens[:n] in catalog),
-                        None,
-                    )
-                    if prefix is not None:
-                        extra = " ".join(sub_tokens[len(prefix) :])
+            with with_help_formatter(app, rich_help=base_ctx.rich_help):
+                if base_ctx.json_payload is not None:
+                    if not sub_tokens:
+                        raise ValueError("--json requires a target command.")
+                    if sub_tokens[0] not in ("trading", "quotecast"):
                         raise ValueError(
-                            f"--json cannot be combined with extra arguments "
-                            f"({extra!r}) for '{' '.join(prefix)}'."
+                            f"--json is not supported for '{' '.join(sub_tokens)}'. "
+                            "Run 'degiro-connector trading schema' or "
+                            "'degiro-connector quotecast schema' to list commands."
                         )
-                    raise ValueError(
-                        f"--json is not supported for '{' '.join(sub_tokens)}'. "
-                        "Run 'degiro-connector schema' to list JSON-capable commands."
-                    )
-                invoke_command_with_json(spec, ctx.json_payload, ctx)
-                return
-            app(sub_tokens)
+                app(sub_tokens)
         finally:
-            app.help_formatter = prev_app_formatter
-            app.meta.help_formatter = prev_meta_formatter
-            reset_context(token)
-
-    app.meta.exit_on_error = False
-    app.meta.print_error = False
-    app.meta.result_action = "return_value"
-    app.meta.help_formatter = help_formatter
+            reset_base_context(token)
 
     return app, catalog
 
 
+def _discard_stdout() -> None:
+    """Let the interpreter flush stdout at exit without failing again."""
+    try:
+        stdout_fd = sys.stdout.fileno()
+    except (OSError, ValueError):
+        return  # Not a real file, such as a test double.
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, stdout_fd)
+    os.close(devnull)
+
+
+def _flush_stdout(exit_code: int) -> int:
+    """Write what is still buffered while an error can still be reported."""
+    if sys.stdout is None:
+        return exit_code
+    try:
+        sys.stdout.flush()
+    except OSError as exc:
+        _discard_stdout()
+        if not isinstance(exc, BrokenPipeError):
+            return exit_code or emit_error(exc)
+    return exit_code
+
+
 def run_cli(argv: list[str] | None = None) -> int:
     """Execute the CLI and return a POSIX exit code."""
+    return _flush_stdout(_run_app(sys.argv[1:] if argv is None else argv))
+
+
+def _run_app(args: list[str]) -> int:
     app, _ = build_app()
-    args = sys.argv[1:] if argv is None else argv
     try:
         app.meta(_partition_setup_args(args))
     except SystemExit as exc:
-        if exc.code is None:
+        # Rich turns a broken pipe into ``SystemExit(1)``.
+        if exc.code is None or isinstance(exc.__context__, BrokenPipeError):
             return 0
         if isinstance(exc.code, int):
             return exc.code
         sys.stderr.write(f"{exc.code}\n")
         return 1
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 0
     except cyclopts.CycloptsError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 2

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 import os
 import sys
-import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+import stat
+from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
+from degiro_connector.cli.base import BaseCliContext, OutputFormat
+from degiro_connector.cli.files import write_atomic
 from degiro_connector.cli.presets import load_user_presets, resolve_preset
 from degiro_connector.cli.query import (
     OutputFormatError,
@@ -23,10 +27,12 @@ from degiro_connector.cli.renderers import (
     render_table,
 )
 from degiro_connector.cli.tabular import (
+    ColumnSpec,
     TableDataset,
     auto_unwrap,
-    parse_columns_arg,
+    dataset_to_records,
     select_dataset_columns,
+    strip_terminal_controls,
     to_table_dataset,
 )
 from degiro_connector.core.exceptions import (
@@ -36,34 +42,55 @@ from degiro_connector.core.exceptions import (
 from degiro_connector.trading.models.account import Format, Report
 from degiro_connector.trading.models.company_logo import CompanyLogo
 
-if TYPE_CHECKING:
-    from degiro_connector.cli.runtime import CliContext, OutputFormat
-
 _ANY_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
 
+class ResultOutputError(Exception):
+    """Raised when a state-changing command succeeded but its output failed."""
+
+    def __init__(self, command_id: str, result: Any, cause: Exception) -> None:
+        super().__init__(f"'{command_id}' succeeded, but its output failed: {cause}")
+        self.result = result
+        self.cause = cause
+
+
+class UnknownOutcomeError(Exception):
+    """Raised when a state-changing command may have been applied despite failing."""
+
+    def __init__(self, command_id: str, cause: Exception) -> None:
+        super().__init__(
+            f"'{command_id}' may have taken effect. "
+            "Check your DEGIRO account before repeating the command."
+        )
+        self.cause = cause
+
+
+def _link_target(out: Path) -> Path:
+    return Path(os.path.realpath(out))
+
+
+def _default_new_file_mode() -> int | None:
+    # The umask can only be read by setting it, for the whole process: not
+    # thread-safe, which is fine for a CLI that writes files from one thread.
+    if os.name != "posix":
+        return None
+    umask = os.umask(0o077)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
 def _write_bytes_output(data: bytes, out: Path) -> None:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{out.name}.",
-        suffix=".tmp",
-        dir=out.parent,
+    target = _link_target(out)
+    if target.exists() and not target.is_file():
+        target.write_bytes(data)
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = (
+        stat.S_IMODE(target.stat().st_mode)
+        if target.exists()
+        else _default_new_file_mode()
     )
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            handle = os.fdopen(fd, "wb")
-        except Exception:
-            os.close(fd)
-            raise
-        with handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, out)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    write_atomic(target, data, mode=mode)
 
 
 def _write_text_output(text: str, out: Path | None) -> None:
@@ -73,8 +100,30 @@ def _write_text_output(text: str, out: Path | None) -> None:
     sys.stdout.write(text)
 
 
-def validate_output_options(ctx: CliContext, *, command_id: str | None) -> None:
-    """Validate ``--query``, ``--query-preset``, and ``query_presets.json`` eagerly."""
+def _validate_existing_target(out: Path, target: Path) -> None:
+    if target.is_dir():
+        raise OutputFormatError(f"--out path is a directory: {out}")
+    if not os.access(target, os.W_OK):
+        raise OutputFormatError(f"--out path is not writable: {out}")
+    if target.is_file() and not os.access(target.parent, os.W_OK | os.X_OK):
+        raise OutputFormatError(f"--out parent directory is not writable: {out}")
+
+
+def _validate_out_path(out: Path) -> None:
+    """Reject an ``--out`` path that cannot be written, before any request is sent."""
+    target = _link_target(out)
+    if target.exists():
+        _validate_existing_target(out, target)
+        return
+    existing = next(parent for parent in target.parents if parent.exists())
+    if not existing.is_dir() or not os.access(existing, os.W_OK | os.X_OK):
+        raise OutputFormatError(f"--out path is not writable: {out}")
+
+
+def validate_output_options(ctx: BaseCliContext, *, command_id: str) -> None:
+    """Validate ``--out``, ``--query``, and ``--query-preset`` eagerly."""
+    if ctx.out is not None:
+        _validate_out_path(ctx.out)
     if ctx.query is not None:
         compile_query(ctx.query)
     if ctx.query_preset is not None:
@@ -97,264 +146,196 @@ def _write_raw_text_output(text: str, out: Path | None) -> None:
         sys.stdout.write("\n")
 
 
-def _dataset_to_records(dataset: TableDataset) -> list[dict[str, Any]]:
-    return [
-        {col.label: row[idx] for idx, col in enumerate(dataset.columns)}
-        for row in dataset.rows
-    ]
-
-
-def _project_data(
-    canonical: Any,
-    *,
-    command_id: str | None,
-    output_format: OutputFormat,
-    query: str | None,
-    query_preset: str | None,
-    presets_file: Path | None,
-) -> tuple[Any, list[str] | None]:
-    if query is not None:
-        return evaluate_query(query, canonical), None
-
-    user_presets = load_user_presets(presets_file) if presets_file is not None else None
-    preset = resolve_preset(
-        command_id,
-        preset_name=query_preset,
-        data=canonical,
-        use_default=(output_format != "json"),
-        user_presets=user_presets,
+def _with_unique_labels(dataset: TableDataset) -> TableDataset:
+    """Name blank and repeated columns, which would overwrite each other in JSON."""
+    labels = [col.label for col in dataset.columns]
+    unique: list[str] = []
+    for idx, label in enumerate(labels):
+        if not label.strip() or label in unique:
+            label = f"{label.strip() or 'col'}_{idx}"
+            while label in labels or label in unique:
+                label += "_"
+        unique.append(label)
+    return TableDataset(
+        columns=tuple(ColumnSpec(key=label) for label in unique),
+        rows=dataset.rows,
     )
-    if preset is not None:
-        return evaluate_query(preset.query, canonical), preset.columns
-    if output_format != "json":
-        return auto_unwrap(canonical), None
-    return canonical, None
 
 
-def _emit_report(
-    result: Report,
-    *,
-    out: Path | None,
-    output_format: OutputFormat,
-    output_override: OutputFormat | None,
-    query: str | None,
-    query_preset: str | None,
-    columns: list[str] | None,
-    csv_delimiter: str,
-    no_header: bool,
-    pretty_json: bool,
-    rich_help: bool,
-) -> None:
-    if query is not None or query_preset is not None:
+def _render_dataset(dataset: TableDataset, ctx: BaseCliContext) -> str:
+    if ctx.output == "table":
+        return render_table(dataset, styled=ctx.styled_tables, no_header=ctx.no_header)
+    return render_csv(dataset, delimiter=ctx.csv_delimiter, no_header=ctx.no_header)
+
+
+def _reject_report_transform(result: Report, ctx: BaseCliContext) -> None:
+    if ctx.output_override is not None or ctx.columns is not None:
+        raise OutputFormatError(
+            f"Cannot render {result.format.value!r} report as {ctx.output}; "
+            "re-run with --format csv."
+        )
+
+
+def _emit_binary_report(result: Report, content: bytes, ctx: BaseCliContext) -> None:
+    _reject_report_transform(result, ctx)
+    if ctx.out is None:
+        # DEGIRO answers ``xls`` requests with XLSX, which is a ZIP file.
+        suffix = "xlsx" if content[:2] == b"PK" else result.format.value
+        raise ValueError(
+            f"Binary {result.format.value.upper()} report ({len(content)} bytes). "
+            f"Re-run with --out report.{suffix}."
+        )
+    _write_bytes_output(content, ctx.out)
+
+
+def _emit_csv_report(content: str, ctx: BaseCliContext) -> None:
+    if (
+        ctx.output == "csv"
+        and ctx.columns is None
+        and not ctx.no_header
+        and ctx.csv_delimiter == ","
+    ):
+        _write_raw_text_output(content, ctx.out)
+        return
+    dataset = parse_csv_report(content)
+    if ctx.output == "json" or ctx.columns is not None:
+        dataset = _with_unique_labels(dataset)
+    if ctx.columns is not None:
+        dataset = select_dataset_columns(dataset, ctx.columns)
+    text = (
+        render_json(dataset_to_records(dataset), pretty_json=ctx.pretty_json)
+        if ctx.output == "json"
+        else _render_dataset(dataset, ctx)
+    )
+    _write_text_output(text, ctx.out)
+
+
+def _emit_report(result: Report, ctx: BaseCliContext) -> None:
+    if ctx.query is not None or ctx.query_preset is not None:
         raise OutputFormatError(
             "Raw DEGIRO Report output does not support --query or --query-preset."
         )
+    if isinstance(result.content, bytes):
+        _emit_binary_report(result, result.content, ctx)
+    elif result.format is Format.CSV:
+        _emit_csv_report(result.content, ctx)
+    else:
+        _reject_report_transform(result, ctx)
+        _write_raw_text_output(result.content, ctx.out)
 
-    if result.is_binary:
-        if output_override is not None or columns is not None:
-            fmt_label = output_override or output_format
-            raise OutputFormatError(
-                f"Cannot render {result.format.value!r} report as {fmt_label}; "
-                "re-run with --format csv."
-            )
-        raw_bytes = (
-            result.content
-            if isinstance(result.content, bytes)
-            else result.content.encode("utf-8")
+
+def _emit_company_logo(result: CompanyLogo, ctx: BaseCliContext) -> None:
+    options = (ctx.output_override, ctx.query, ctx.query_preset, ctx.columns)
+    if any(option is not None for option in options):
+        raise OutputFormatError(
+            f"Binary CompanyLogo ({result.content_type}) cannot be formatted "
+            f"with --output {ctx.output}, --query, --query-preset, or --columns."
         )
-        if out is None:
-            raise ValueError(
-                f"Binary {result.format.value.upper()} report "
-                f"({len(raw_bytes)} bytes). "
-                f"Re-run with --out report.{result.format.value}."
-            )
-        _write_bytes_output(raw_bytes, out)
-        return
-
-    if not isinstance(result.content, str):
-        raise TypeError(
-            f"Expected text report content, got {type(result.content).__name__}."
+    if ctx.out is None:
+        raise ValueError(
+            f"Binary CompanyLogo ({result.content_type}, "
+            f"{len(result.content)} bytes). "
+            f"Re-run with --out logo{result.extension}."
         )
+    _write_bytes_output(result.content, ctx.out)
 
-    if result.format != Format.CSV:
-        if output_override is not None or columns is not None:
-            fmt_label = output_override or output_format
-            raise OutputFormatError(
-                f"Cannot render {result.format.value!r} report as {fmt_label}; "
-                "re-run with --format csv."
-            )
-        _write_raw_text_output(result.content, out)
-        return
 
-    if output_format == "json" and columns is None:
-        _write_raw_text_output(result.content, out)
-        return
-
-    if (
-        output_format == "csv"
-        and columns is None
-        and not no_header
-        and csv_delimiter == ","
-    ):
-        _write_raw_text_output(result.content, out)
-        return
-
-    dataset = parse_csv_report(result.content)
-    if columns is not None:
-        dataset = select_dataset_columns(dataset, columns)
-
-    if output_format == "table":
-        styled = out is None and sys.stdout.isatty() and rich_help
-        _write_text_output(
-            render_table(dataset, styled=styled, no_header=no_header),
-            out,
-        )
-        return
-
-    if output_format == "csv":
-        _write_text_output(
-            render_csv(dataset, delimiter=csv_delimiter, no_header=no_header),
-            out,
-        )
-        return
-
-    # output_format == "json" with explicit --columns on a CSV report
-    _write_text_output(
-        render_json(_dataset_to_records(dataset), pretty_json=pretty_json),
-        out,
+def _project(
+    result: Any, ctx: BaseCliContext, command_id: str
+) -> tuple[Any, Sequence[str] | None]:
+    """Apply the query or preset; return the data and the columns to keep."""
+    canonical = _ANY_ADAPTER.dump_python(result, mode="json")
+    if ctx.query is not None:
+        return evaluate_query(ctx.query, canonical), ctx.columns
+    preset = resolve_preset(
+        command_id,
+        preset_name=ctx.query_preset,
+        data=canonical,
+        use_default=ctx.output != "json",
+        user_presets=load_user_presets(ctx.query_presets_file),
     )
+    if preset is not None:
+        return evaluate_query(preset.query, canonical), ctx.columns or preset.columns
+    if ctx.output != "json":
+        canonical = auto_unwrap(canonical)
+    return canonical, ctx.columns
+
+
+def _emit_data(result: Any, ctx: BaseCliContext, command_id: str) -> None:
+    transforms = (ctx.query, ctx.query_preset, ctx.columns)
+    if ctx.output == "json" and all(option is None for option in transforms):
+        indent = 2 if ctx.pretty_json else None
+        payload = _ANY_ADAPTER.dump_json(result, indent=indent) + b"\n"
+        _write_text_output(payload.decode("utf-8"), ctx.out)
+        return
+    projected, columns = _project(result, ctx, command_id)
+    if ctx.output != "json":
+        dataset = to_table_dataset(projected, selected_columns=columns)
+        _write_text_output(_render_dataset(dataset, ctx), ctx.out)
+        return
+    if columns is not None:
+        projected = dataset_to_records(
+            to_table_dataset(auto_unwrap(projected), selected_columns=columns)
+        )
+    _write_text_output(render_json(projected, pretty_json=ctx.pretty_json), ctx.out)
 
 
 def emit_result(
     result: Any,
     *,
-    out: Path | None = None,
-    pretty_json: bool = True,
-    ctx: CliContext | None = None,
-    command_id: str | None = None,
+    ctx: BaseCliContext,
+    command_id: str,
     default_format: OutputFormat | None = None,
 ) -> None:
-    """Write a service result to ``out`` or stdout using the configured output format."""
-    eff_out = ctx.out if ctx is not None else out
-    eff_pretty = ctx.pretty_json if ctx is not None else pretty_json
-    output_override = ctx.output_override if ctx is not None else None
-    if default_format is not None and output_override is None:
-        eff_output: OutputFormat = default_format
-    else:
-        eff_output = ctx.output if ctx is not None else "table"
-    eff_query = ctx.query if ctx is not None else None
-    eff_preset = ctx.query_preset if ctx is not None else None
-    eff_columns = (
-        list(ctx.parsed_columns)
-        if ctx is not None and ctx.parsed_columns is not None
-        else (parse_columns_arg(ctx.columns) if ctx is not None else None)
-    )
-    eff_delimiter = ctx.csv_delimiter if ctx is not None else ","
-    eff_no_header = ctx.no_header if ctx is not None else False
-    eff_rich_help = ctx.rich_help if ctx is not None else True
-    eff_presets_file = ctx.query_presets_file if ctx is not None else None
-
+    """Write a result as asked; ``default_format`` applies without ``--output``."""
+    if default_format is not None and ctx.output_override is None:
+        ctx = replace(ctx, output=default_format)
     if isinstance(result, CompanyLogo):
-        if (
-            output_override is not None
-            or eff_query is not None
-            or eff_preset is not None
-            or eff_columns is not None
-        ):
-            fmt_label = output_override or eff_output
-            raise OutputFormatError(
-                f"Binary CompanyLogo ({result.content_type}) cannot be formatted "
-                f"with --output {fmt_label}, --query, --query-preset, or --columns."
-            )
-        if eff_out is None:
-            raise ValueError(
-                f"Binary CompanyLogo ({result.content_type}, "
-                f"{len(result.content)} bytes). "
-                f"Re-run with --out logo{result.extension}."
-            )
-        _write_bytes_output(result.content, eff_out)
-        return
+        _emit_company_logo(result, ctx)
+    elif isinstance(result, Report):
+        _emit_report(result, ctx)
+    else:
+        _emit_data(result, ctx, command_id)
 
-    if isinstance(result, Report):
-        _emit_report(
-            result,
-            out=eff_out,
-            output_format=eff_output,
-            output_override=output_override,
-            query=eff_query,
-            query_preset=eff_preset,
-            columns=eff_columns,
-            csv_delimiter=eff_delimiter,
-            no_header=eff_no_header,
-            pretty_json=eff_pretty,
-            rich_help=eff_rich_help,
-        )
-        return
 
-    # Fast path for default JSON output with no query/preset/columns transforms.
-    if (
-        eff_output == "json"
-        and eff_query is None
-        and eff_preset is None
-        and eff_columns is None
-    ):
-        payload = _ANY_ADAPTER.dump_json(result, indent=2 if eff_pretty else None)
-        if eff_out is not None:
-            _write_bytes_output(payload + b"\n", eff_out)
-            return
-        sys.stdout.write(payload.decode("utf-8") + "\n")
-        return
-
-    # Stage 1: Canonicalize to JSON-native Python primitives.
-    canonical = _ANY_ADAPTER.dump_python(result, mode="json")
-
-    # Stage 2: Filter / project (--query > --query-preset > default > auto-unwrap).
-    projected, preset_columns = _project_data(
-        canonical,
+def emit_schema(
+    build: Callable[[], Any], *, ctx: BaseCliContext, command_id: str, is_index: bool
+) -> None:
+    """Write a command index in the chosen format, or one JSON Schema as JSON."""
+    validate_output_options(ctx, command_id=command_id)
+    emit_result(
+        build(),
+        ctx=ctx,
         command_id=command_id,
-        output_format=eff_output,
-        query=eff_query,
-        query_preset=eff_preset,
-        presets_file=eff_presets_file,
+        default_format=None if is_index else "json",
     )
-    selected_columns = eff_columns if eff_columns is not None else preset_columns
 
-    # Stage 3 & 4: Render JSON, Rich table, or CSV.
-    if eff_output == "json":
-        if selected_columns is not None:
-            dataset = to_table_dataset(
-                auto_unwrap(projected),
-                selected_columns=selected_columns,
-            )
-            projected = _dataset_to_records(dataset)
-        _write_text_output(render_json(projected, pretty_json=eff_pretty), eff_out)
-        return
 
-    dataset = to_table_dataset(projected, selected_columns=selected_columns)
-    if eff_output == "table":
-        styled = eff_out is None and sys.stdout.isatty() and eff_rich_help
-        _write_text_output(
-            render_table(dataset, styled=styled, no_header=eff_no_header),
-            out=eff_out,
-        )
-        return
-
-    _write_text_output(
-        render_csv(dataset, delimiter=eff_delimiter, no_header=eff_no_header),
-        eff_out,
-    )
+def _write_error(text: str) -> None:
+    sys.stderr.write(strip_terminal_controls(text))
 
 
 def emit_error(exc: Exception) -> int:
     """Write a concise error message to stderr and return an exit code."""
+    if isinstance(exc, ResultOutputError):
+        try:
+            result = _ANY_ADAPTER.dump_json(exc.result).decode("utf-8")
+        except Exception:
+            result = repr(exc.result)
+        _write_error(f"Error: {exc}\nDo not repeat the command. Result: {result}\n")
+        return 5
+    if isinstance(exc, UnknownOutcomeError):
+        code = emit_error(exc.cause)
+        _write_error(f"Warning: {exc}\n")
+        return code
     if isinstance(exc, OperationNotAllowedError):
-        sys.stderr.write(f"Error: {exc} (Blocked by active --allowlist guard.)\n")
+        _write_error(f"Error: {exc} (Blocked by active --allowlist guard.)\n")
         return 4
     if isinstance(exc, DeGiroAuthError):
-        sys.stderr.write(f"Auth error: {exc}\n")
+        _write_error(f"Auth error: {exc}\n")
         return 3
     if isinstance(exc, (ValidationError, ValueError)):
-        sys.stderr.write(f"Validation error: {exc}\n")
+        _write_error(f"Validation error: {exc}\n")
         return 2
-    sys.stderr.write(f"Error: {exc}\n")
+    _write_error(f"Error: {exc}\n")
     return 1

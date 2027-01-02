@@ -1,19 +1,26 @@
 from pydantic import BaseModel, Field
 
-from degiro_connector.core.models.base import DeGiroModel
+from degiro_connector.core.models.base import (
+    DeGiroModel,
+    DeGiroRequest,
+    ListOrNull,
+    NonBlankStr,
+    NonNegativeInt,
+    PositiveInt,
+)
 
 
-class FavoriteName(DeGiroModel):
-    name: str = Field(min_length=1)
+class FavoriteName(DeGiroRequest):
+    name: NonBlankStr
 
 
 class FavoriteId(BaseModel):
     data: int
 
 
-class FavoritePosition(DeGiroModel):
-    position: int
-    list_id: int
+class FavoritePosition(DeGiroRequest):
+    position: NonNegativeInt
+    list_id: PositiveInt
 
 
 class FavoriteItem(DeGiroModel):
@@ -24,5 +31,5 @@ class FavoriteItem(DeGiroModel):
     product_ids: list[int] = Field(default_factory=list)
 
 
-class FavoriteBatch(BaseModel):
-    data: list[FavoriteItem] = Field(default_factory=list)
+class FavoriteBatch(DeGiroModel):
+    data: ListOrNull[FavoriteItem] = Field(default_factory=list)

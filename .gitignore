@@ -21,8 +21,21 @@ __pycache__
 
 # FILES
 .coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.ruff_cache/
+.eggs/
+*.egg
+.DS_Store
+Thumbs.db
+apple-logo.*
 .env
 .env.*
+.envrc
+*.pem
+*.key
+*.p12
 !.env.example
 *.bat
 *.csv

@@ -1,4 +1,4 @@
-"""Session lifecycle commands (``degiro-connector auth``)."""
+"""Session lifecycle commands (``degiro-connector trading auth``)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,15 @@ import cyclopts
 import requests
 from cyclopts import Parameter
 
-from degiro_connector.cli.output import emit_result
-from degiro_connector.cli.runtime import (
+from degiro_connector.cli.files import prompt_stderr
+from degiro_connector.cli.output import emit_result, validate_output_options
+from degiro_connector.cli.query import OutputFormatError
+from degiro_connector.cli.trading.runtime import (
+    CliContext,
     delete_saved_session,
     get_context,
-    load_saved_device,
+    load_device_of,
+    resolve_allowed_operations,
     resolve_credentials,
     resolve_session_with_source,
     save_session,
@@ -45,7 +49,7 @@ def _handle_two_factor(
     http_session: requests.Session | None,
     request_timeout: float,
 ) -> TradingSession:
-    code_raw = input("6-digit OTP: ").strip()
+    code_raw = prompt_stderr("6-digit OTP: ").strip()
     if not code_raw:
         raise ValueError("OTP code must not be empty.")
     otp_creds = credentials.model_copy(
@@ -114,7 +118,7 @@ def _handle_in_app_approval(
             poll_interval=poll_interval,
             poll_timeout=poll_timeout,
         )
-    input("Approve login in the DEGIRO app, then press Enter...")
+    prompt_stderr("Approve login in the DEGIRO app, then press Enter...")
     return authenticate(
         poll_creds,
         device=device,
@@ -165,6 +169,24 @@ def perform_interactive_login(
         )
 
 
+def _reject_output_options(ctx: CliContext) -> None:
+    """``--print-env`` writes shell code to stdout: nothing may reshape it."""
+    if any(
+        option is not None
+        for option in (
+            ctx.out,
+            ctx.output_override,
+            ctx.query,
+            ctx.query_preset,
+            ctx.columns,
+        )
+    ):
+        raise OutputFormatError(
+            "--print-env cannot be combined with --out, --output, --query, "
+            "--query-preset, or --columns."
+        )
+
+
 @auth_app.command(name="login")
 def login(
     *,
@@ -185,21 +207,24 @@ def login(
 ) -> None:
     """Authenticate and save ``session.json`` (0600) by default."""
     ctx = get_context()
+    if print_env:
+        _reject_output_options(ctx)
+    else:
+        validate_output_options(ctx, command_id="auth.login")
     creds = resolve_credentials(ctx, username=username, otp=otp, prompt_if_tty=True)
     if creds is None:
         raise SessionExpiredError(
             "No credentials found. Set DEGIRO_USERNAME/DEGIRO_PASSWORD, "
-            "run 'degiro-connector setup', or run login interactively."
+            "run 'degiro-connector trading config-setup', or run login interactively."
         )
-    device = load_saved_device(ctx.device_file)
     session = perform_interactive_login(
         creds,
-        device=device,
+        device=load_device_of(ctx, creds.username),
         request_timeout=ctx.request_timeout,
         wait_in_app=wait_in_app,
     )
     if not no_save:
-        save_session(ctx.session_file, session)
+        save_session(ctx.session_file, session, username=creds.username)
 
     if print_env:
         sys.stdout.write(
@@ -231,6 +256,7 @@ def status(
 ) -> None:
     """Show active session source and account id (never prints session_id)."""
     ctx = get_context()
+    validate_output_options(ctx, command_id="auth.status")
     source, session = resolve_session_with_source(ctx)
     payload: dict[str, object] = {
         "source": source,
@@ -242,11 +268,13 @@ def status(
     if verify:
         if session is None:
             raise SessionExpiredError(
-                "No active session to verify. Run 'degiro-connector auth login'."
+                "No active session to verify. "
+                "Run 'degiro-connector trading auth login'."
             )
         with TradingClient(
             trading_session=session,
             request_timeout=ctx.request_timeout,
+            allowed_operations=resolve_allowed_operations(ctx),
         ) as client:
             details = client.account.get_client_details()
         payload["verified"] = True
@@ -260,7 +288,8 @@ def status(
 def logout() -> None:
     """Terminate the active session on DEGIRO and delete ``session.json`` only."""
     ctx = get_context()
-    source, session = resolve_session_with_source(ctx)
+    validate_output_options(ctx, command_id="auth.logout")
+    source, session = resolve_session_with_source(ctx, any_owner=True)
     if session is None:
         emit_result(
             {"logged_out": False, "session_file_removed": False},

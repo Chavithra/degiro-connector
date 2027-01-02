@@ -216,7 +216,7 @@ def test_auto_unwrap_and_all_coercion_shapes() -> None:
 
 
 def test_columns_selection_and_cell_formatting() -> None:
-    assert parse_columns_arg("id, name , ") == ["id", "name"]
+    assert parse_columns_arg("id, name , ") == ("id", "name")
     with pytest.raises(OutputFormatError, match="cannot be empty"):
         parse_columns_arg(" , ")
 

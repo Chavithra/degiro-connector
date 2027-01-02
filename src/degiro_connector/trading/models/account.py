@@ -2,12 +2,22 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, Field, StrictBytes, StrictStr, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBytes,
+    StrictStr,
+    model_validator,
+)
 
 from degiro_connector.core.models.base import (
     DateRangeRequest,
     DeGiroExtraModel,
     DeGiroModel,
+    DeGiroRequest,
+    ListOrNull,
+    NonBlankStr,
+    NonNegativeInt,
 )
 
 
@@ -28,7 +38,7 @@ class CashMovements(DeGiroModel):
 
 
 class AccountOverview(DeGiroModel):
-    cash_movements: list[CashMovements] | None = Field(default=None)
+    cash_movements: ListOrNull[CashMovements] = Field(default_factory=list)
 
 
 class OverviewWrapper(BaseModel):
@@ -47,8 +57,8 @@ class Format(str, Enum):
 
 
 class ReportRequest(DateRangeRequest):
-    country: str
-    lang: str
+    country: NonBlankStr
+    lang: NonBlankStr
     format: Format = Field(default=Format.CSV)
 
 
@@ -83,9 +93,9 @@ class UpdateOption(str, Enum):
     TRANSACTIONS = "transactions"
 
 
-class UpdateRequest(BaseModel):
+class UpdateRequest(DeGiroRequest):
     option: UpdateOption
-    last_updated: int = Field(default=0)
+    last_updated: NonNegativeInt = Field(default=0)
 
 
 class UpcomingPayment(DeGiroExtraModel):
@@ -98,8 +108,8 @@ class UpcomingPayment(DeGiroExtraModel):
     pay_date: str | None = None
 
 
-class UpcomingPayments(BaseModel):
-    data: list[UpcomingPayment] = Field(default_factory=list)
+class UpcomingPayments(DeGiroModel):
+    data: ListOrNull[UpcomingPayment] = Field(default_factory=list)
 
 
 def _flatten_cells(cells: list[Any]) -> dict[str, Any]:
@@ -114,16 +124,12 @@ def _flatten_cells(cells: list[Any]) -> dict[str, Any]:
 def _flatten_row(row: Any) -> dict[str, Any]:
     if not isinstance(row, dict):
         raise TypeError(f"Expected row dict, got {type(row).__name__}.")
-    result: dict[str, Any] = {}
-    value = row.get("value")
-    if isinstance(value, list):
-        for meta_key in ("id", "isAdded", "isRemoved"):
-            if meta_key in row:
-                result[meta_key] = row[meta_key]
-        result.update(_flatten_cells(value))
-    else:
-        result.update(row)
-    return result
+    cells = row.get("value")
+    if not isinstance(cells, list):
+        return dict(row)
+    metadata = {key: row[key] for key in ("id", "isAdded", "isRemoved") if key in row}
+    known = {key: value for key, value in metadata.items() if value is not None}
+    return {**metadata, **_flatten_cells(cells), **known}
 
 
 class PositionRow(DeGiroExtraModel):
@@ -204,15 +210,36 @@ class GenericRowsSection(DeGiroModel):
 
 
 _RowT = TypeVar("_RowT", bound=BaseModel)
+_ValueT = TypeVar("_ValueT")
+
+
+def _optional(
+    raw: dict[str, Any], key: str, expected: type[_ValueT], *, label: str
+) -> _ValueT | None:
+    value = raw.get(key)
+    if value is not None and not isinstance(value, expected):
+        raise TypeError(
+            f"Expected {expected.__name__} for {label}, got {type(value).__name__}."
+        )
+    return value
 
 
 def _extract_rows(raw: dict[str, Any], key: str) -> list[Any]:
-    rows = raw.get("value")
-    if rows is None:
-        return []
-    if not isinstance(rows, list):
-        raise TypeError(f"Expected list for '{key}.value', got {type(rows).__name__}.")
-    return rows
+    return _optional(raw, "value", list, label=f"'{key}.value'") or []
+
+
+def _parse_last_updated(raw_lu: Any, key: str) -> int:
+    if raw_lu is None:
+        return 0
+    if isinstance(raw_lu, bool):
+        raise TypeError(f"Expected int for '{key}.lastUpdated', got bool.")
+    if isinstance(raw_lu, int):
+        return raw_lu
+    if isinstance(raw_lu, str):
+        return int(raw_lu)
+    raise TypeError(
+        f"Expected int for '{key}.lastUpdated', got {type(raw_lu).__name__}."
+    )
 
 
 def _parse_typed_rows(
@@ -221,9 +248,8 @@ def _parse_typed_rows(
     row_cls: type[_RowT],
 ) -> tuple[int, list[_RowT]]:
     rows = _extract_rows(raw, key)
-    last_updated = raw.get("lastUpdated")
     return (
-        0 if last_updated is None else last_updated,
+        _parse_last_updated(raw.get("lastUpdated"), key),
         [row_cls.model_validate(_flatten_row(r)) for r in rows],
     )
 
@@ -232,14 +258,7 @@ def _require_section_dict(
     payload: dict[str, Any],
     key: str,
 ) -> dict[str, Any] | None:
-    section = payload.get(key)
-    if section is None:
-        return None
-    if not isinstance(section, dict):
-        raise TypeError(
-            f"Expected dict for section '{key}', got {type(section).__name__}."
-        )
-    return section
+    return _optional(payload, key, dict, label=f"section '{key}'")
 
 
 class AccountSnapshot(DeGiroModel):
@@ -252,77 +271,58 @@ class AccountSnapshot(DeGiroModel):
     alerts: GenericRowsSection | None = None
 
     @classmethod
+    def _parse_typed_section(
+        cls,
+        payload: dict[str, Any],
+        key: str,
+        row_cls: type[Any],
+        section_cls: type[Any],
+    ) -> Any:
+        raw = _require_section_dict(payload, key)
+        if raw is None:
+            return None
+        last_updated, items = _parse_typed_rows(raw, key, row_cls)
+        return section_cls(last_updated=last_updated, items=items)
+
+    @classmethod
+    def _parse_generic_section(
+        cls,
+        payload: dict[str, Any],
+        key: str,
+    ) -> GenericRowsSection | None:
+        raw = _require_section_dict(payload, key)
+        if raw is None:
+            return None
+        rows = _extract_rows(raw, key)
+        return GenericRowsSection(
+            last_updated=_parse_last_updated(raw.get("lastUpdated"), key),
+            items=[_flatten_row(r) for r in rows],
+        )
+
+    @classmethod
     def from_raw(cls, payload: dict[str, Any]) -> "AccountSnapshot":
-        portfolio_raw = _require_section_dict(payload, "portfolio")
-        portfolio: PortfolioSection | None = None
-        if portfolio_raw is not None:
-            last_updated, pos_items = _parse_typed_rows(
-                portfolio_raw, "portfolio", PositionRow
-            )
-            portfolio = PortfolioSection(last_updated=last_updated, items=pos_items)
-
-        orders_raw = _require_section_dict(payload, "orders")
-        orders: OrdersSection | None = None
-        if orders_raw is not None:
-            last_updated, order_items = _parse_typed_rows(
-                orders_raw, "orders", OrderRow
-            )
-            orders = OrdersSection(last_updated=last_updated, items=order_items)
-
-        historical_raw = _require_section_dict(payload, "historicalOrders")
-        historical_orders: OrdersSection | None = None
-        if historical_raw is not None:
-            last_updated, hist_items = _parse_typed_rows(
-                historical_raw, "historicalOrders", OrderRow
-            )
-            historical_orders = OrdersSection(
-                last_updated=last_updated, items=hist_items
-            )
-
-        cash_raw = _require_section_dict(payload, "cashFunds")
-        cash_funds: CashFundsSection | None = None
-        if cash_raw is not None:
-            last_updated, cash_items = _parse_typed_rows(
-                cash_raw, "cashFunds", CashFundRow
-            )
-            cash_funds = CashFundsSection(last_updated=last_updated, items=cash_items)
-
         total_raw = _require_section_dict(payload, "totalPortfolio")
         total_portfolio: TotalPortfolioSection | None = None
         if total_raw is not None:
             cells = _extract_rows(total_raw, "totalPortfolio")
-            raw_lu = total_raw.get("lastUpdated")
             total_portfolio = TotalPortfolioSection(
-                last_updated=0 if raw_lu is None else int(raw_lu),
+                last_updated=_parse_last_updated(
+                    total_raw.get("lastUpdated"), "totalPortfolio"
+                ),
                 values=_flatten_cells(cells),
             )
-
-        tx_raw = _require_section_dict(payload, "transactions")
-        transactions: GenericRowsSection | None = None
-        if tx_raw is not None:
-            rows = _extract_rows(tx_raw, "transactions")
-            raw_lu = tx_raw.get("lastUpdated")
-            transactions = GenericRowsSection(
-                last_updated=0 if raw_lu is None else int(raw_lu),
-                items=[_flatten_row(r) for r in rows],
-            )
-
-        alerts_raw = _require_section_dict(payload, "alerts")
-        alerts: GenericRowsSection | None = None
-        if alerts_raw is not None:
-            rows = _extract_rows(alerts_raw, "alerts")
-            raw_lu = alerts_raw.get("lastUpdated")
-            alerts = GenericRowsSection(
-                last_updated=0 if raw_lu is None else int(raw_lu),
-                items=[_flatten_row(r) for r in rows],
-            )
-
         return cls(
-            portfolio=portfolio,
-            orders=orders,
-            historical_orders=historical_orders,
-            cash_funds=cash_funds,
+            portfolio=cls._parse_typed_section(
+                payload, "portfolio", PositionRow, PortfolioSection
+            ),
+            orders=cls._parse_typed_section(payload, "orders", OrderRow, OrdersSection),
+            historical_orders=cls._parse_typed_section(
+                payload, "historicalOrders", OrderRow, OrdersSection
+            ),
+            cash_funds=cls._parse_typed_section(
+                payload, "cashFunds", CashFundRow, CashFundsSection
+            ),
             total_portfolio=total_portfolio,
-            transactions=transactions,
-            alerts=alerts,
+            transactions=cls._parse_generic_section(payload, "transactions"),
+            alerts=cls._parse_generic_section(payload, "alerts"),
         )

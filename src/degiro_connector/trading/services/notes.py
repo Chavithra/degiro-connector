@@ -1,3 +1,6 @@
+import re
+
+from degiro_connector.core.http import require_positive_int
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.note import (
     NoteAddRequest,
@@ -12,16 +15,21 @@ from degiro_connector.trading.transport import AuthMode, Transport
 
 
 class NotesService:
+    """Product notes. A failed write raises ``DeGiroError``, never returns False."""
+
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
 
     def get(self, product_id: int | str) -> NoteBatch:
+        if isinstance(product_id, str) and re.fullmatch("[0-9]+", product_id):
+            product_id = int(product_id)
+        param = str(require_positive_int(product_id, name="product_id"))
         res = self._transport.request(
             method="GET",
             url=urls.NOTES_LIST,
             operation=Operation.NOTES_GET,
             auth=AuthMode.QUERY,
-            params={"productId": str(product_id)},
+            params={"productId": param},
         )
         return res.parse_model(NoteBatch)
 
@@ -46,9 +54,10 @@ class NotesService:
         return res.parse_model(NoteEditResponse).data
 
     def delete(self, note_id: int) -> bool:
+        valid_id = require_positive_int(note_id, name="note_id")
         res = self._transport.request(
             method="DELETE",
-            url=f"{urls.NOTES_LIST}/{note_id}",
+            url=f"{urls.NOTES_LIST}/{valid_id}",
             operation=Operation.NOTES_DELETE,
             auth=AuthMode.QUERY,
         )

@@ -1,35 +1,31 @@
 import logging
 import os
 
-import polars as pl
-from pydantic import BaseModel
-
-from degiro_connector.quotecast.models.chart import ChartRequest, Interval
-from degiro_connector.quotecast.tools.chart_fetcher import ChartFetcher
+from degiro_connector.quotecast import (
+    ChartRequest,
+    Interval,
+    QuotecastClient,
+    SeriesSpec,
+)
 
 logging.basicConfig(level=logging.INFO)
 
 user_token = int(os.environ["DEGIRO_USER_TOKEN"])
 chart_request = ChartRequest(
-    culture="fr-FR",
-    period=Interval.P1D,
-    requestid="1",
-    resolution=Interval.PT60M,
     series=[
-        "issueid:360148977",
-        "price:issueid:360148977",
-        "ohlc:issueid:360148977",
-        "volume:issueid:360148977",
+        SeriesSpec.info("360148977"),
+        SeriesSpec.price("360148977"),
+        SeriesSpec.ohlc("360148977"),
+        SeriesSpec.volume("360148977"),
     ],
+    period=Interval.P1D,
+    resolution=Interval.PT60M,
+    culture="fr-FR",
     tz="Europe/Paris",
 )
 
-with ChartFetcher(user_token=user_token) as chart_fetcher:
-    chart = chart_fetcher.get_chart(
-        chart_request=chart_request,
-        raw=False,
-    )
+with QuotecastClient(user_token=user_token) as client:
+    chart = client.charts.get(chart_request)
 
-if isinstance(chart, BaseModel):
-    for series in chart.series:
-        print(pl.DataFrame(data=series.data, orient="row"))
+for series in chart.series:
+    print(series)

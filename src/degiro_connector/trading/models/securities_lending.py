@@ -2,7 +2,7 @@ from datetime import date as Date
 
 from pydantic import BaseModel, Field
 
-from degiro_connector.core.models.base import DeGiroExtraModel
+from degiro_connector.core.models.base import DeGiroExtraModel, ListOrNull
 
 
 class SecuritiesLendingStatus(DeGiroExtraModel):
@@ -43,7 +43,7 @@ class SecuritiesLendingReportPosition(DeGiroExtraModel):
     price: float
     price_ccy: str
     product_id: str
-    quantity: int
+    quantity: int | float
     revenue_status: str
     value: float
 
@@ -53,9 +53,9 @@ class SecuritiesLendingReportSnapshotItem(DeGiroExtraModel):
     accrual_ccy: str
     client_id: str | None = None
     collateral_value: float | None = None
-    collateral_value_ccy: str
+    collateral_value_ccy: str | None = None
     earning_to_date: float | None = None
-    earning_to_date_ccy: str
+    earning_to_date_ccy: str | None = None
     initial_accrual: float
     position_value: float | None = None
     position_value_ccy: str | None = None
@@ -63,4 +63,4 @@ class SecuritiesLendingReportSnapshotItem(DeGiroExtraModel):
 
 
 class SecuritiesLendingReportSnapshot(BaseModel):
-    data: list[SecuritiesLendingReportSnapshotItem] = Field(default_factory=list)
+    data: ListOrNull[SecuritiesLendingReportSnapshotItem] = Field(default_factory=list)

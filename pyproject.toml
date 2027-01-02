@@ -13,46 +13,46 @@ classifiers = [
 ]
 dependencies = [
     "isodate>=0.6.1",
-    "pydantic>=2.11.7",
+    "pydantic>=2.11.7,<3",
     "pyotp>=2.9.0",
     "requests>=2.33.0",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 description = "This is yet another library to access Degiro's API."
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10"
-version = "4.0.0"
+version = "4.1.0"
 
 [project.scripts]
 degiro-connector = "degiro_connector.cli:main"
 
 [project.urls]
 repository = "https://github.com/chavithra/degiro-connector"
+documentation = "https://github.com/chavithra/degiro-connector#readme"
+issues = "https://github.com/chavithra/degiro-connector/issues"
 
 [project.optional-dependencies]
 all = [
-    "cyclopts>=3.0.0",
+    "cyclopts>=4.0.0,<6",
     "jmespath>=1.0.1",
-    "polars>=1.33.0",
     "rich>=13.0.0",
 ]
 cli = [
-    "cyclopts>=3.0.0",
+    "cyclopts>=4.0.0,<6",
     "jmespath>=1.0.1",
     "rich>=13.0.0",
 ]
 dev = [
     "black>=26.10.1",
+    "coverage>=7.0",
     "flake8>=7.3.0",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
     "pytest-mock>=3.17.0",
     "types-jmespath>=1.0.2",
     "types-requests>=2.33.0.20261030",
-]
-quotecast = [
-    "polars>=1.33.0",
 ]
 
 [build-system]

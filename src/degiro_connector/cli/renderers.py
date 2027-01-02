@@ -11,9 +11,15 @@ from typing import Any
 from rich import box
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from degiro_connector.cli.query import OutputFormatError
-from degiro_connector.cli.tabular import ColumnSpec, TableDataset, format_cell
+from degiro_connector.cli.tabular import (
+    ColumnSpec,
+    TableDataset,
+    format_cell,
+    strip_terminal_controls,
+)
 
 
 def normalize_csv_delimiter(raw: str) -> str:
@@ -40,6 +46,29 @@ def render_json(data: Any, *, pretty_json: bool) -> str:
     )
 
 
+def _literal(value: Any) -> Text:
+    """Show *value* as it is: no Rich markup, emoji codes, or terminal escapes."""
+    return Text(strip_terminal_controls(format_cell(value)))
+
+
+def build_rich_table(
+    dataset: TableDataset, *, styled: bool, no_header: bool = False
+) -> Table:
+    """Build the Rich table shared by one-shot and live rendering."""
+    table = Table(
+        box=box.SIMPLE_HEAVY if styled else box.ASCII,
+        show_header=not no_header,
+        header_style="bold" if styled else "",
+    )
+    for col in dataset.columns:
+        table.add_column(
+            _literal(col.label), justify=col.align or "left", overflow="fold"
+        )
+    for row in dataset.rows:
+        table.add_row(*(_literal(cell) for cell in row))
+    return table
+
+
 def render_table(
     dataset: TableDataset,
     *,
@@ -50,20 +79,6 @@ def render_table(
     """Render a ``TableDataset`` to a terminal-ready or plain ASCII table."""
     if not dataset.columns and not dataset.rows:
         return "" if no_header else "(no rows)\n"
-
-    table = Table(
-        box=box.SIMPLE_HEAVY if styled else box.ASCII,
-        show_header=not no_header,
-        header_style="bold" if styled else "",
-    )
-    for col in dataset.columns:
-        table.add_column(
-            col.label,
-            justify=col.align or "left",
-            overflow="fold",
-        )
-    for row in dataset.rows:
-        table.add_row(*(format_cell(cell) for cell in row))
 
     resolved_width = (
         width
@@ -77,9 +92,10 @@ def render_table(
         no_color=not styled,
         color_system="auto" if styled else None,
         width=resolved_width,
+        markup=False,
         highlight=False,
     )
-    console.print(table)
+    console.print(build_rich_table(dataset, styled=styled, no_header=no_header))
     return buffer.getvalue()
 
 
@@ -103,16 +119,13 @@ def render_csv(
 def parse_csv_report(content: str) -> TableDataset:
     """Parse a raw DEGIRO CSV report string into a ``TableDataset``."""
     reader = csv.reader(io.StringIO(content.lstrip("\ufeff")))
-    all_rows = [row for row in reader if any(cell != "" for cell in row)]
-    if not all_rows:
+    rows = [row for row in reader if any(row)]
+    if not rows:
         return TableDataset(columns=(), rows=())
-
-    header = all_rows[0]
-    width = max(len(row) for row in all_rows)
-    header_cols = [header[i] if i < len(header) else f"col_{i}" for i in range(width)]
-    columns = tuple(ColumnSpec(key=col) for col in header_cols)
-    body: list[tuple[Any, ...]] = []
-    for raw_row in all_rows[1:]:
-        padded = [raw_row[i] if i < len(raw_row) else "" for i in range(width)]
-        body.append(tuple(padded))
-    return TableDataset(columns=columns, rows=tuple(body))
+    width = max(map(len, rows))
+    header, *body = rows
+    names = [*header, *(f"col_{i}" for i in range(len(header), width))]
+    return TableDataset(
+        columns=tuple(ColumnSpec(key=name) for name in names),
+        rows=tuple((*row, *[""] * (width - len(row))) for row in body),
+    )

@@ -1,3 +1,4 @@
+from degiro_connector.core.http import require_positive_int
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.favorite import (
     FavoriteBatch,
@@ -10,6 +11,8 @@ from degiro_connector.trading.transport import AuthMode, Transport
 
 
 class FavoritesService:
+    """Favorites lists. A failed write raises ``DeGiroError``, never returns False."""
+
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
 
@@ -33,9 +36,10 @@ class FavoritesService:
         return res.parse_model(FavoriteId).data
 
     def rename(self, list_id: int, name: str) -> bool:
+        valid_id = require_positive_int(list_id, name="list_id")
         res = self._transport.request(
             method="PUT",
-            url=f"{urls.FAVOURITES_LIST}/{list_id}",
+            url=f"{urls.FAVOURITES_LIST}/{valid_id}",
             operation=Operation.FAVORITES_RENAME,
             auth=AuthMode.QUERY,
             json_body=FavoriteName(name=name).to_payload(),
@@ -53,28 +57,40 @@ class FavoritesService:
         return res.is_success
 
     def delete(self, list_id: int) -> bool:
+        valid_id = require_positive_int(list_id, name="list_id")
         res = self._transport.request(
             method="DELETE",
-            url=f"{urls.FAVOURITES_LIST}/{list_id}",
+            url=f"{urls.FAVOURITES_LIST}/{valid_id}",
             operation=Operation.FAVORITES_DELETE,
             auth=AuthMode.QUERY,
         )
         return res.is_success
 
-    def add_product(self, list_id: int, product_id: int) -> bool:
+    def _change_product(
+        self, method: str, operation: Operation, *, list_id: int, product_id: int
+    ) -> bool:
+        valid_list_id = require_positive_int(list_id, name="list_id")
+        valid_product_id = require_positive_int(product_id, name="product_id")
         res = self._transport.request(
-            method="PUT",
-            url=f"{urls.FAVOURITES_LIST}/{list_id}/products/{product_id}",
-            operation=Operation.FAVORITES_ADD_PRODUCT,
+            method=method,
+            url=f"{urls.FAVOURITES_LIST}/{valid_list_id}/products/{valid_product_id}",
+            operation=operation,
             auth=AuthMode.QUERY,
         )
         return res.is_success
 
-    def remove_product(self, list_id: int, product_id: int) -> bool:
-        res = self._transport.request(
-            method="DELETE",
-            url=f"{urls.FAVOURITES_LIST}/{list_id}/products/{product_id}",
-            operation=Operation.FAVORITES_REMOVE_PRODUCT,
-            auth=AuthMode.QUERY,
+    def add_product(self, list_id: int, product_id: int) -> bool:
+        return self._change_product(
+            "PUT",
+            Operation.FAVORITES_ADD_PRODUCT,
+            list_id=list_id,
+            product_id=product_id,
         )
-        return res.is_success
+
+    def remove_product(self, list_id: int, product_id: int) -> bool:
+        return self._change_product(
+            "DELETE",
+            Operation.FAVORITES_REMOVE_PRODUCT,
+            list_id=list_id,
+            product_id=product_id,
+        )

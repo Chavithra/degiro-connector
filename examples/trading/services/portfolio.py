@@ -19,7 +19,7 @@ def main() -> None:
     credentials = Credentials(
         username=os.environ["DEGIRO_USERNAME"],
         password=os.environ["DEGIRO_PASSWORD"],
-        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET"),
+        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET") or None,
     )
     today = date.today()
 

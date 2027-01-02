@@ -3,14 +3,20 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from degiro_connector.core.models.base import DeGiroModel
+from degiro_connector.core.models.base import (
+    DeGiroModel,
+    DeGiroRequest,
+    NonBlankStr,
+    NonNegativeInt,
+    PositiveInt,
+)
 
 
-class NewsRequest(DeGiroModel):
-    isin: str
-    limit: int = Field(default=10, gt=0)
-    offset: int = Field(default=0, ge=0)
-    languages: str
+class NewsRequest(DeGiroRequest):
+    isin: NonBlankStr
+    limit: PositiveInt = Field(default=10)
+    offset: NonNegativeInt = Field(default=0)
+    languages: NonBlankStr
 
 
 class NewsItem(DeGiroModel):
@@ -29,7 +35,7 @@ class NewsItem(DeGiroModel):
     title: str
 
 
-class NewsBatch(BaseModel):
+class NewsBatch(DeGiroModel):
     items: list[NewsItem] = Field(default_factory=list)
     offset: int
     total: int
@@ -39,12 +45,12 @@ class BatchWrapper(BaseModel):
     data: NewsBatch
 
 
-class PreviewRequest(DeGiroModel):
-    limit: int = Field(default=20, gt=0)
+class PreviewRequest(DeGiroRequest):
+    limit: PositiveInt = Field(default=20)
     category: str | None = Field(default=None)
 
 
-class TopNewsPreview(BaseModel):
+class TopNewsPreview(DeGiroModel):
     offset: int
     items: list[dict[str, Any]]
     total: int
@@ -54,13 +60,13 @@ class PreviewWrapper(BaseModel):
     data: TopNewsPreview
 
 
-class LatestRequest(DeGiroModel):
-    languages: str
-    limit: int = Field(gt=0)
-    offset: int = Field(ge=0)
+class LatestRequest(DeGiroRequest):
+    languages: NonBlankStr
+    limit: PositiveInt
+    offset: NonNegativeInt
 
 
-class LatestNews(BaseModel):
+class LatestNews(DeGiroModel):
     offset: int
     items: list[dict[str, Any]]
     total: int

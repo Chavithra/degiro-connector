@@ -10,7 +10,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from degiro_connector.cli.app import run_cli
     except ModuleNotFoundError as exc:
-        if exc.name in ("cyclopts", "jmespath", "rich"):
+        if exc.name is not None and exc.name.split(".", 1)[0] in (
+            "cyclopts",
+            "jmespath",
+            "rich",
+        ):
             sys.stderr.write(
                 "CLI dependencies are not installed. "
                 'Install with: pip install "degiro-connector[cli]"\n'

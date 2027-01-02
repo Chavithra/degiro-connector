@@ -15,6 +15,8 @@ from degiro_connector.trading.transport import AuthMode, Transport, quote_path_s
 
 
 class OrdersService:
+    """Orders. A failed update or delete raises ``DeGiroError``, never returns False."""
+
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
 
@@ -28,15 +30,10 @@ class OrdersService:
         )
         wire = res.parse_model(CheckingWrapper).data
         checked = bind_checked_order(wire.confirmation_id, order)
-        return CheckingResponse(
-            **wire.model_dump(),
-            checked_order=checked,
-        ).model_copy(
-            update={
-                "response_datetime": res.response_datetime,
-                "request_duration": res.request_duration,
-            }
-        )
+        data = wire.model_dump()
+        data["response_datetime"] = res.response_datetime
+        data["request_duration"] = res.request_duration
+        return CheckingResponse(**data, checked_order=checked)
 
     def confirm(self, order: CheckedOrder) -> ConfirmationResponse:
         encoded_id = quote_path_segment(order.confirmation_id, name="confirmation_id")

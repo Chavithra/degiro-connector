@@ -2,11 +2,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from degiro_connector.core.exceptions import DeGiroValidationError
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.account import (
     AccountOverview,
     AccountSnapshot,
+    Format,
     OverviewRequest,
     OverviewWrapper,
     Report,
@@ -15,7 +15,28 @@ from degiro_connector.trading.models.account import (
     UpdateRequest,
 )
 from degiro_connector.trading.operations import Operation
-from degiro_connector.trading.transport import AuthMode, Transport
+from degiro_connector.trading.transport import (
+    AuthMode,
+    Transport,
+    TransportResponse,
+)
+
+
+def _report_problem(res: TransportResponse, report_format: Format) -> str | None:
+    """Say why *res* cannot be a report, e.g. an error page sent with HTTP 200."""
+    content_type = res.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if report_format.is_binary:
+        if not res.content:
+            return "Empty body"
+        unexpected = content_type.startswith("text/") or content_type.endswith(
+            ("/json", "+json", "/xml", "+xml")
+        )
+    else:
+        unexpected = report_format is Format.CSV and content_type in (
+            "text/html",
+            "application/json",
+        )
+    return f"Unexpected content type {content_type!r}" if unexpected else None
 
 
 class AccountService:
@@ -32,9 +53,8 @@ class AccountService:
         payload = res.parse_dict()
         data = payload.get("data")
         if not isinstance(data, dict):
-            raise DeGiroValidationError(
-                raw_data=res.text,
-                cause=TypeError("Expected dict with dict 'data' field."),
+            raise res.validation_error(
+                TypeError("Expected dict with dict 'data' field.")
             )
         return data
 
@@ -80,6 +100,11 @@ class AccountService:
             auth=AuthMode.QUERY,
             params=request.to_payload(exclude={"format"}),
         )
+        problem = _report_problem(res, request.format)
+        if problem is not None:
+            raise res.validation_error(
+                ValueError(f"{problem} for {request.format.value} report.")
+            )
         content: bytes | str = res.content if request.format.is_binary else res.text
         return Report(content=content, format=request.format)
 
@@ -125,5 +150,6 @@ class AccountService:
         payload = res.parse_dict()
         try:
             return AccountSnapshot.from_raw(payload)
-        except (ValidationError, TypeError) as exc:
-            raise DeGiroValidationError(raw_data=res.text, cause=exc) from exc
+        except (ValidationError, TypeError, ValueError) as exc:
+            error = res.validation_error(exc)
+        raise error from error.cause

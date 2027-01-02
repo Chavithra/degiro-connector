@@ -30,8 +30,8 @@ class DeGiroAuthError(DeGiroError):
         self.error_details = error_details
 
 
-class CaptchaRequiredError(DeGiroAuthError):
-    """Exception raised when DEGIRO requires a captcha."""
+class _DetailAuthError(DeGiroAuthError):
+    """Auth error accepting ``error_details`` as a second positional argument."""
 
     def __init__(
         self,
@@ -47,29 +47,18 @@ class CaptchaRequiredError(DeGiroAuthError):
             response_text=response_text,
             error_details=error_details,
         )
+
+
+class CaptchaRequiredError(_DetailAuthError):
+    """Exception raised when DEGIRO requires a captcha."""
 
 
 class SessionExpiredError(DeGiroAuthError):
     """Exception raised when a DEGIRO session is missing, expired, or rejected."""
 
 
-class TwoFactorRequiredError(DeGiroAuthError):
+class TwoFactorRequiredError(_DetailAuthError):
     """Exception raised when login requires a 2FA OTP code."""
-
-    def __init__(
-        self,
-        message: str,
-        error_details: Any = None,
-        *,
-        status_code: int | None = None,
-        response_text: str = "",
-    ) -> None:
-        super().__init__(
-            message,
-            status_code=status_code,
-            response_text=response_text,
-            error_details=error_details,
-        )
 
 
 class InAppApprovalRequiredError(DeGiroAuthError):

@@ -1,8 +1,8 @@
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from http.cookiejar import CookieJar
+from http.cookiejar import Cookie, CookieJar
 import json
 import time
 from typing import Any, Protocol, TypeVar
@@ -12,18 +12,30 @@ import requests
 
 from degiro_connector.core.exceptions import (
     DeGiroAuthError,
-    DeGiroHTTPError,
     DeGiroTransportError,
     DeGiroValidationError,
     OperationNotAllowedError,
-    SessionExpiredError,
 )
 from degiro_connector.core.http import (
     build_http_session,
+    build_validation_error,
+    cookie_jar_lock,
+    decode_response_text,
     missing_default_headers,
     quote_path_segment,
-    redact_secret as _redact_secret,
+    raise_for_status,
+    redact_request_error,
+    redact_secret,
+    redact_secrets,
+    response_encoding,
 )
+from degiro_connector.trading.models.session import TradingSession
+from degiro_connector.trading.operations import (
+    READ_OPERATIONS,
+    Operation,
+    freeze_operations,
+)
+from degiro_connector.trading.urls import PRODUCTS_INFO
 
 __all__ = [
     "AuthMode",
@@ -37,8 +49,6 @@ __all__ = [
     "missing_default_headers",
     "quote_path_segment",
 ]
-from degiro_connector.trading.models.session import TradingSession
-from degiro_connector.trading.operations import Operation
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _T = TypeVar("_T")
@@ -60,6 +70,7 @@ class TransportResponse:
     response_datetime: datetime
     request_duration: timedelta
     encoding: str = "utf-8"
+    secrets: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def is_success(self) -> bool:
@@ -69,32 +80,34 @@ class TransportResponse:
     def text(self) -> str:
         return self.content.decode(self.encoding, errors="replace")
 
-    def json(self) -> Any:
-        if not self.content.strip():
-            return None
+    def validation_error(self, cause: Exception) -> DeGiroValidationError:
+        """Describe why this body is unusable, with ``secrets`` scrubbed."""
+        return build_validation_error(
+            self.text, cause, lambda text: redact_secrets(text, self.secrets)
+        )
+
+    def _parse(self, parse: Callable[[str], _T]) -> _T:
         try:
-            return json.loads(self.content.decode(self.encoding))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise DeGiroValidationError(raw_data=self.text, cause=exc) from exc
+            return parse(self.content.decode(self.encoding))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
+            error = self.validation_error(exc)
+        # Raised outside ``except`` so the raw error is not kept as context.
+        raise error from error.cause
+
+    def json(self) -> Any:
+        return self._parse(json.loads) if self.content.strip() else None
 
     def parse_model(self, model_cls: type[_ModelT]) -> _ModelT:
-        try:
-            return model_cls.model_validate_json(self.content)
-        except ValidationError as exc:
-            raise DeGiroValidationError(raw_data=self.text, cause=exc) from exc
+        return self._parse(model_cls.model_validate_json)
 
     def parse_adapter(self, adapter: TypeAdapter[_T]) -> _T:
-        try:
-            return adapter.validate_json(self.content)
-        except ValidationError as exc:
-            raise DeGiroValidationError(raw_data=self.text, cause=exc) from exc
+        return self._parse(adapter.validate_json)
 
     def parse_dict(self) -> dict[str, Any]:
         payload = self.json()
         if not isinstance(payload, dict):
-            raise DeGiroValidationError(
-                raw_data=self.text,
-                cause=TypeError(f"Expected dict, got {type(payload).__name__}."),
+            raise self.validation_error(
+                TypeError(f"Expected dict, got {type(payload).__name__}.")
             )
         return payload
 
@@ -102,12 +115,34 @@ class TransportResponse:
 DEGIRO_DOMAIN = "trader.degiro.nl"
 
 
-def is_degiro_cookie_domain(domain: str) -> bool:
+def is_degiro_cookie_domain(domain: str | None) -> bool:
     """Return True if *domain* is ``trader.degiro.nl`` or a parent domain of it."""
-    normalized = domain.lstrip(".").lower()
+    normalized = (domain or "").lstrip(".").lower()
     if "." not in normalized:
         return False
     return normalized == DEGIRO_DOMAIN or DEGIRO_DOMAIN.endswith(f".{normalized}")
+
+
+def degiro_cookies(http_session: requests.Session) -> list[Cookie]:
+    """List the cookies *http_session* sends to DEGIRO, read under the jar's lock."""
+    jar = getattr(http_session, "cookies", None)
+    if not isinstance(jar, CookieJar):
+        return []
+    with cookie_jar_lock(jar):
+        return [cookie for cookie in jar if is_degiro_cookie_domain(cookie.domain)]
+
+
+def remove_degiro_cookies(
+    http_session: requests.Session, *, name: str | None = None
+) -> None:
+    """Remove DEGIRO cookies, or only those called *name*; keep other sites'."""
+    jar = getattr(http_session, "cookies", None)
+    if not isinstance(jar, CookieJar):
+        return
+    with cookie_jar_lock(jar):
+        for cookie in degiro_cookies(http_session):
+            if name is None or cookie.name == name:
+                jar.clear(cookie.domain, cookie.path, cookie.name)
 
 
 class Transport(Protocol):
@@ -123,6 +158,13 @@ class Transport(Protocol):
     ) -> TransportResponse: ...
 
     def close(self) -> None: ...
+
+
+class SessionTransport(Transport, Protocol):
+    """A transport that authenticates with a ``TradingSession``."""
+
+    @property
+    def trading_session(self) -> TradingSession: ...
 
 
 def _apply_auth(
@@ -155,6 +197,14 @@ def _apply_auth(
             raise ValueError(f"Unsupported AuthMode: {auth!r}")
 
 
+def _encode_query(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Copy *params*, sending booleans as ``true``/``false``."""
+    return {
+        key: str(value).lower() if isinstance(value, bool) else value
+        for key, value in (params or {}).items()
+    }
+
+
 class TradingTransport:
     def __init__(
         self,
@@ -163,6 +213,7 @@ class TradingTransport:
         http_session: requests.Session | None = None,
         request_timeout: float = 30.0,
         _owns_http_session: bool | None = None,
+        _clear_session_cookies: bool = True,
     ) -> None:
         self._trading_session = trading_session
         self.request_timeout = request_timeout
@@ -172,7 +223,9 @@ class TradingTransport:
         self._http_session = (
             http_session if http_session is not None else build_http_session()
         )
-        self._clear_jsessionid_cookies()
+        # False only during login, whose JSESSIONID ``remember_device()`` needs.
+        self._clear_session_cookies = _clear_session_cookies
+        self._drop_session_cookies()
 
     @property
     def trading_session(self) -> TradingSession:
@@ -181,17 +234,12 @@ class TradingTransport:
     @trading_session.setter
     def trading_session(self, value: TradingSession) -> None:
         self._trading_session = value
-        self._clear_jsessionid_cookies()
+        self._drop_session_cookies()
 
-    def _clear_jsessionid_cookies(self) -> None:
-        jar = getattr(self._http_session, "cookies", None)
-        if not isinstance(jar, CookieJar):
-            return
-        for cookie in list(jar):
-            if cookie.name == "JSESSIONID" and is_degiro_cookie_domain(
-                cookie.domain or ""
-            ):
-                jar.clear(domain=cookie.domain, path=cookie.path, name=cookie.name)
+    def _drop_session_cookies(self) -> None:
+        """Keep a server-set JSESSIONID from competing with ``trading_session``."""
+        if self._clear_session_cookies:
+            remove_degiro_cookies(self._http_session, name="JSESSIONID")
 
     def request(
         self,
@@ -203,12 +251,28 @@ class TradingTransport:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | list[Any] | None = None,
     ) -> TransportResponse:
-        del operation  # used by wrappers such as GuardedTransport
-        query = dict(params) if params else {}
-        headers: dict[str, str] = {}
+        session = self._trading_session
+        return self._request_with_session(
+            session,
+            method,
+            url,
+            operation=operation,
+            auth=auth,
+            params=params,
+            json_body=json_body,
+        )
 
-        sid = self.trading_session.session_id
-        acct = self.trading_session.int_account
+    def _prepare_request(
+        self,
+        session: TradingSession,
+        url: str,
+        *,
+        auth: AuthMode,
+        params: dict[str, Any] | None,
+    ) -> tuple[str, str, dict[str, Any], dict[str, str]]:
+        query = _encode_query(params)
+        headers: dict[str, str] = {}
+        acct = session.int_account
         needs_account = (
             auth
             in (AuthMode.QUERY, AuthMode.QUERY_AND_COOKIE, AuthMode.JSESSIONID_PATH)
@@ -220,22 +284,35 @@ class TradingTransport:
                 "fetch_int_account=True to authenticate() or set "
                 "TradingSession.int_account."
             )
-        if "{int_account}" in url:
-            url = url.replace("{int_account}", str(acct))
-        display_url = url
+        display_url = url.replace("{int_account}", str(acct))
         request_url = _apply_auth(
             auth=auth,
             display_url=display_url,
-            sid=sid,
+            sid=session.session_id,
             acct=acct,
             query=query,
             headers=headers,
         )
-
-        # Fill missing default headers without mutating caller-supplied http_session
         if not self._owns_http_session:
             headers.update(missing_default_headers(self._http_session, headers))
+        return display_url, request_url, query, headers
 
+    def _request_with_session(
+        self,
+        session: TradingSession,
+        method: str,
+        url: str,
+        *,
+        operation: Operation | None = None,  # label forwarded for guards/logging
+        auth: AuthMode = AuthMode.QUERY,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | list[Any] | None = None,
+    ) -> TransportResponse:
+        del operation  # used by wrappers such as GuardedTransport
+        display_url, request_url, query, headers = self._prepare_request(
+            session, url, auth=auth, params=params
+        )
+        failure: requests.RequestException | None = None
         start_ns = time.perf_counter_ns()
         try:
             response = self._http_session.request(
@@ -245,37 +322,49 @@ class TradingTransport:
                 json=json_body,
                 headers=headers or None,
                 timeout=self.request_timeout,
+                # A followed redirect drops the auth cookie, hides an expired
+                # session behind a login page, and turns a write into a GET.
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
-            raise DeGiroTransportError(_redact_secret(str(exc), sid), exc) from exc
+            failure = redact_request_error(exc, session.session_id)
+        if failure is not None:
+            # Raised outside ``except`` so the raw error is not kept as context.
+            raise DeGiroTransportError(str(failure), failure) from failure
         duration_ns = time.perf_counter_ns() - start_ns
-
-        if response.status_code == 401:
-            raise SessionExpiredError(
-                "DEGIRO session expired.",
-                status_code=response.status_code,
-                response_text=response.text,
-            )
-        if not response.ok:
-            raise DeGiroHTTPError(
-                status_code=response.status_code,
-                url=display_url,
-                response_text=response.text,
-            )
-
+        self._drop_session_cookies()
+        raise_for_status(
+            response.status_code,
+            url=display_url,
+            read_text=lambda: redact_secret(
+                decode_response_text(response), session.session_id
+            ),
+        )
         return TransportResponse(
             content=response.content,
             headers={k.lower(): v for k, v in response.headers.items()},
             status_code=response.status_code,
             response_datetime=datetime.now(timezone.utc),
             request_duration=timedelta(microseconds=duration_ns // 1000),
-            encoding=response.encoding or "utf-8",
+            encoding=response_encoding(response),
+            secrets=(session.session_id,),
         )
 
     def close(self) -> None:
         """Close only the owned local HTTP pool; never calls logout()."""
         if self._owns_http_session:
             self._http_session.close()
+
+
+def _is_method_of(operation: Operation, method: str, url: str) -> bool:
+    """Return False for a write request labelled as a read operation."""
+    if operation not in READ_OPERATIONS or method.upper() in ("GET", "HEAD"):
+        return True
+    return (
+        operation is Operation.PRODUCTS_GET_INFO
+        and method.upper() == "POST"
+        and url == PRODUCTS_INFO
+    )
 
 
 class GuardedTransport:
@@ -287,7 +376,11 @@ class GuardedTransport:
         allowed_operations: Collection[Operation],
     ) -> None:
         self._inner = inner
-        self.allowed_operations = frozenset(allowed_operations)
+        self._allowed_operations = freeze_operations(allowed_operations)
+
+    @property
+    def allowed_operations(self) -> frozenset[Operation]:
+        return self._allowed_operations
 
     def request(
         self,
@@ -299,9 +392,13 @@ class GuardedTransport:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | list[Any] | None = None,
     ) -> TransportResponse:
-        if operation is None or operation not in self.allowed_operations:
+        if (
+            not isinstance(operation, Operation)
+            or operation not in self._allowed_operations
+            or not _is_method_of(operation, method, url)
+        ):
             raise OperationNotAllowedError(
-                operation.value if operation is not None else None,
+                operation.value if isinstance(operation, Operation) else operation,
                 url,
             )
         return self._inner.request(

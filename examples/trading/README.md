@@ -1,6 +1,13 @@
 # Trading Examples
 
-All examples use the `TradingClient` public API and read credentials from environment variables instead of config files.
+These scripts show how to use the `TradingClient` public API.
+
+**Scope**
+
+- **Covers:** logging in, managing sessions, and calling every Trading service.
+- **Does not cover:**
+  - Charts and live quotes (see the [Quotecast examples](../quotecast/README.md)).
+  - Method signatures (see the [Trading reference](../../src/degiro_connector/trading/README.md)).
 
 ## Table of Contents
 
@@ -10,6 +17,8 @@ All examples use the `TradingClient` public API and read credentials from enviro
   - [2.2. Services (`services/`)](#22-services-services)
 
 ## 1. Environment Variables
+
+The scripts read your credentials from environment variables, not from config files.
 
 Copy `.env.example` to `.env` at the repository root and load it before running any script:
 
@@ -36,13 +45,11 @@ export DEGIRO_INT_ACCOUNT="<your-int-account>"
 
 ## 2. Example Index
 
-Examples are split into authentication and lifecycle patterns under `auth/` and per-service demonstrations under `services/`.
+This index lists the scripts by topic, with what each one demonstrates.
 
 ### 2.1. Getting Started & Auth (`auth/`)
 
-These scripts walk through quickstart setup, interactive 2FA/in-app approval, and device trust.
-
-They also cover session resumption, managed clients, and read-only guardrails:
+These scripts cover the ways to log in, reuse a session, and restrict a client (start with `quickstart.py`):
 
 | Script | Demonstrates |
 |:-|:-|
@@ -55,7 +62,7 @@ They also cover session resumption, managed clients, and read-only guardrails:
 
 ### 2.2. Services (`services/`)
 
-These scripts mirror `src/degiro_connector/trading/services/` 1-to-1, with one runnable example per service:
+These scripts show each `TradingClient` service, with one script per service:
 
 | Script | Demonstrates |
 |:-|:-|

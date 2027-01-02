@@ -2,7 +2,11 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from degiro_connector.core.models.base import DateRangeRequest, DeGiroExtraModel
+from degiro_connector.core.models.base import (
+    DateRangeRequest,
+    DeGiroExtraModel,
+    ListOrNull,
+)
 
 
 class HistoryRequest(DateRangeRequest):
@@ -23,7 +27,7 @@ class HistoryItem(DeGiroExtraModel):
     order_type_id: int | None = Field(default=None)
     price: float | None = Field(default=None)
     product_id: int | None = Field(default=None)
-    quantity: int | None = Field(default=None)
+    quantity: int | float | None = Field(default=None)
     total: float | None = Field(default=None)
     total_fees_in_base_currency: float | None = Field(default=None)
     total_in_base_currency: float | None = Field(default=None)
@@ -35,4 +39,4 @@ class HistoryItem(DeGiroExtraModel):
 
 
 class TransactionsHistory(BaseModel):
-    data: list[HistoryItem] = Field(default_factory=list)
+    data: ListOrNull[HistoryItem] = Field(default_factory=list)

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import fnmatch
-import json
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from degiro_connector.cli.files import load_json_dict
 from degiro_connector.cli.query import OutputFormatError, compile_query
 
 
@@ -20,7 +21,7 @@ class QueryPreset(BaseModel):
     name: str
     query: str
     description: str = ""
-    columns: list[str] | None = None
+    columns: list[str] | None = Field(default=None, min_length=1)
     default: bool = False
 
     @field_validator("query")
@@ -40,7 +41,49 @@ _SNAPSHOT_SECTION_TO_PRESET: dict[str, str] = {
     "alerts": "alerts",
 }
 
+
+def _config_preset(*, secrets: dict[str, str], files: tuple[str, ...]) -> QueryPreset:
+    """Show settings, then *secrets* (name to ``section.field``), then *files*."""
+    rows = [
+        f"{{name: '{name}', value: {field}, "
+        f"source: {field.split('.')[0]}.active_source}}"
+        for name, field in secrets.items()
+    ]
+    rows += [
+        f"{{name: '{name}', value: {name}.path}}"
+        for name in ("config_file", "query_presets_file", *files)
+    ]
+    return QueryPreset(
+        name="values",
+        description="One row per setting, secret and file, with its source.",
+        query=(
+            "[entries(settings)[].{name: key, value: value.value, "
+            f"source: value.source}}, [{', '.join(rows)}]][]"
+        ),
+        columns=["name", "value", "source"],
+        default=True,
+    )
+
+
 BUILTIN_PRESETS: dict[str, list[QueryPreset]] = {
+    "config-show": [
+        _config_preset(
+            secrets={
+                "username": "credentials_file.username",
+                "password": "credentials_file.password",
+                "totp_secret_key": "credentials_file.totp_secret_key",
+                "device": "device_file.device_id",
+                "session_id": "session_file.session_id",
+            },
+            files=("credentials_file", "device_file", "session_file"),
+        )
+    ],
+    "quotecast.config-show": [
+        _config_preset(
+            secrets={"user_token": "quotecast_file.user_token"},
+            files=("quotecast_file",),
+        )
+    ],
     "account.get-update": [
         QueryPreset(
             name="portfolio",
@@ -265,59 +308,141 @@ BUILTIN_PRESETS: dict[str, list[QueryPreset]] = {
             default=True,
         ),
     ],
+    "quotecast.chart": [
+        QueryPreset(
+            name="series",
+            description="Overview of returned chart series metadata.",
+            query=(
+                "series[*].{id: id, kind: kind, expires: expires, "
+                "start: start, resolution: resolution}"
+            ),
+        ),
+        QueryPreset(
+            name="price",
+            description="Flattened price series points.",
+            query="series[?kind=='price'].points[]",
+        ),
+        QueryPreset(
+            name="volume",
+            description="Flattened volume series points.",
+            query="series[?kind=='volume'].points[]",
+        ),
+        QueryPreset(
+            name="ohlc",
+            description="Flattened OHLC bars.",
+            query="series[?kind=='ohlc'].bars[]",
+        ),
+        QueryPreset(
+            name="info",
+            description="Object metadata fields for the first info series.",
+            query="series[?kind=='info'] | [0].data",
+        ),
+        QueryPreset(
+            name="raw",
+            description="Flattened raw timeseries rows.",
+            query="series[?kind=='raw'].rows[]",
+        ),
+    ],
 }
+
+
+AutoPresetSelector = Callable[[dict[str, QueryPreset], Any], QueryPreset | None]
+
+
+def _auto_select_account_update(
+    by_name: dict[str, QueryPreset],
+    data: Any,
+) -> QueryPreset | None:
+    if not isinstance(data, dict):
+        return None
+    populated = [
+        section
+        for section in _SNAPSHOT_SECTION_TO_PRESET
+        if data.get(section) is not None
+    ]
+    if len(populated) == 1:
+        return by_name.get(_SNAPSHOT_SECTION_TO_PRESET[populated[0]])
+    if len(populated) > 1:
+        choices = ", ".join(_SNAPSHOT_SECTION_TO_PRESET[s] for s in populated)
+        raise OutputFormatError(
+            "Multiple sections present in 'account.get-update' response. "
+            f"Select one with --query-preset <name> (populated: {choices})."
+        )
+    return None
+
+
+def _select_chart_preset(
+    by_name: dict[str, QueryPreset],
+    data: Any,
+) -> QueryPreset | None:
+    series = data.get("series") if isinstance(data, dict) else None
+    if not isinstance(series, list):
+        return None
+    kinds = [str(s.get("kind", "")) for s in series if isinstance(s, dict)]
+    if len(series) == 1 and kinds:
+        return by_name.get(kinds[0])
+    # Points of several price, volume, or ohlc series fit in one table.
+    for kind in ("price", "volume", "ohlc"):
+        if set(kinds) == {kind}:
+            return by_name.get(kind)
+    return by_name.get("series")
+
+
+_AUTO_SELECTORS: dict[str, AutoPresetSelector] = {
+    "account.get-update": _auto_select_account_update,
+    "quotecast.chart": _select_chart_preset,
+}
+
+
+def _parse_preset_entry(
+    cmd_pattern: str,
+    preset_name: Any,
+    spec: Any,
+    path: Path,
+) -> QueryPreset:
+    if not isinstance(preset_name, str) or not isinstance(spec, dict):
+        raise OutputFormatError(
+            f"Invalid preset {preset_name!r} under {cmd_pattern!r} in {path}."
+        )
+    if "name" in spec and spec["name"] != preset_name:
+        raise OutputFormatError(
+            f"Preset {preset_name!r} under {cmd_pattern!r} in {path} "
+            f"cannot override name with {spec['name']!r}."
+        )
+    try:
+        return QueryPreset.model_validate({**spec, "name": preset_name})
+    except ValidationError as exc:
+        raise OutputFormatError(
+            f"Invalid preset {preset_name!r} under {cmd_pattern!r} in {path}: {exc}"
+        ) from exc
+
+
+def _parse_command_presets(
+    cmd_pattern: Any,
+    mapping: Any,
+    path: Path,
+) -> tuple[str, list[QueryPreset]]:
+    if not isinstance(cmd_pattern, str) or not isinstance(mapping, dict):
+        raise OutputFormatError(
+            f"Invalid preset group {cmd_pattern!r} in {path}; "
+            "expected {command_pattern: {preset_name: {...}}}."
+        )
+    entries = [
+        _parse_preset_entry(cmd_pattern, preset_name, spec, path)
+        for preset_name, spec in mapping.items()
+    ]
+    return cmd_pattern, entries
 
 
 def load_user_presets(path: Path) -> dict[str, list[QueryPreset]]:
     """Load optional user-defined query presets from ``query_presets.json``."""
     if not path.exists():
         return {}
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise OutputFormatError(
-            f"Unable to read query presets file {path}: {exc}"
-        ) from exc
-    try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise OutputFormatError(
-            f"Invalid JSON in query presets file {path}: {exc}"
-        ) from exc
-
-    if not isinstance(raw, dict):
-        raise OutputFormatError(f"Expected JSON object in query presets file {path}.")
-
-    parsed: dict[str, list[QueryPreset]] = {}
-    for cmd_pattern, mapping in raw.items():
-        if not isinstance(cmd_pattern, str) or not isinstance(mapping, dict):
-            raise OutputFormatError(
-                f"Invalid preset group {cmd_pattern!r} in {path}; "
-                "expected {command_pattern: {preset_name: {...}}}."
-            )
-        entries: list[QueryPreset] = []
-        for preset_name, spec in mapping.items():
-            if not isinstance(preset_name, str) or not isinstance(spec, dict):
-                raise OutputFormatError(
-                    f"Invalid preset {preset_name!r} under {cmd_pattern!r} "
-                    f"in {path}."
-                )
-            if "name" in spec and spec["name"] != preset_name:
-                raise OutputFormatError(
-                    f"Preset {preset_name!r} under {cmd_pattern!r} in {path} "
-                    f"cannot override name with {spec['name']!r}."
-                )
-            try:
-                entries.append(
-                    QueryPreset.model_validate({**spec, "name": preset_name})
-                )
-            except ValidationError as exc:
-                raise OutputFormatError(
-                    f"Invalid preset {preset_name!r} under {cmd_pattern!r} "
-                    f"in {path}: {exc}"
-                ) from exc
-        parsed[cmd_pattern] = entries
-    return parsed
+    raw = load_json_dict(path, label="query presets", error=OutputFormatError)
+    return dict(
+        _parse_command_presets(cmd_pattern, mapping, path)
+        for cmd_pattern, mapping in raw.items()
+    )
 
 
 def _collect_matching(
@@ -360,8 +485,24 @@ def list_presets_for_command(
     return list(merged.values())
 
 
+def _preset_named(
+    name: str, by_name: dict[str, QueryPreset], command_id: str
+) -> QueryPreset:
+    if name in by_name:
+        return by_name[name]
+    if by_name:
+        raise OutputFormatError(
+            f"Unknown --query-preset '{name}' for '{command_id}'. "
+            f"Available presets: {', '.join(by_name)}."
+        )
+    raise OutputFormatError(
+        f"Unknown --query-preset '{name}'; "
+        f"no query presets are registered for '{command_id}'."
+    )
+
+
 def resolve_preset(
-    command_id: str | None,
+    command_id: str,
     *,
     preset_name: str | None,
     data: Any,
@@ -369,53 +510,14 @@ def resolve_preset(
     user_presets: dict[str, list[QueryPreset]] | None = None,
 ) -> QueryPreset | None:
     """Resolve the active ``QueryPreset`` for a command invocation."""
-    if command_id is None:
-        if preset_name is not None:
-            raise OutputFormatError(
-                f"Unknown --query-preset '{preset_name}'; "
-                "no query presets are registered for this command."
-            )
-        return None
-
     presets = list_presets_for_command(command_id, user_presets=user_presets)
     by_name = {p.name: p for p in presets}
-
     if preset_name is not None:
-        if preset_name in by_name:
-            return by_name[preset_name]
-        if presets:
-            available = ", ".join(by_name)
-            raise OutputFormatError(
-                f"Unknown --query-preset '{preset_name}' for '{command_id}'. "
-                f"Available presets: {available}."
-            )
-        raise OutputFormatError(
-            f"Unknown --query-preset '{preset_name}'; "
-            f"no query presets are registered for '{command_id}'."
-        )
-
+        return _preset_named(preset_name, by_name, command_id)
     if not use_default:
         return None
-
     defaults = [p for p in presets if p.default]
     if defaults:
         return defaults[-1]
-
-    # Ergonomic auto-selection for single-section AccountSnapshot responses.
-    if command_id == "account.get-update" and isinstance(data, dict):
-        populated = [
-            section
-            for section in _SNAPSHOT_SECTION_TO_PRESET
-            if data.get(section) is not None
-        ]
-        if len(populated) == 1:
-            auto_name = _SNAPSHOT_SECTION_TO_PRESET[populated[0]]
-            return by_name.get(auto_name)
-        if len(populated) > 1:
-            choices = ", ".join(_SNAPSHOT_SECTION_TO_PRESET[s] for s in populated)
-            raise OutputFormatError(
-                f"Multiple sections present in '{command_id}' response. "
-                f"Select one with --query-preset <name> (populated: {choices})."
-            )
-
-    return None
+    selector = _AUTO_SELECTORS.get(command_id)
+    return selector(by_name, data) if selector is not None else None

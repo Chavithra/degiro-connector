@@ -1,7 +1,13 @@
 from datetime import date, timedelta
 import os
 
-from degiro_connector.trading import Credentials, TradingClient, build_http_session
+from degiro_connector.trading import (
+    READ_ONLY,
+    Credentials,
+    TradingClient,
+    build_http_session,
+)
+from degiro_connector.trading.operations import ORDER_CHECK_OPERATIONS
 from degiro_connector.trading.models.order import (
     Action,
     HistoryRequest,
@@ -17,7 +23,7 @@ def main() -> None:
     credentials = Credentials(
         username=os.environ["DEGIRO_USERNAME"],
         password=os.environ["DEGIRO_PASSWORD"],
-        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET"),
+        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET") or None,
     )
 
     # All four typed OrderRequest variants:
@@ -55,11 +61,14 @@ def main() -> None:
         client = TradingClient.from_credentials(
             credentials,
             http_session=http_session,
+            allowed_operations=READ_ONLY | ORDER_CHECK_OPERATIONS,
         )
         check = client.orders.check(limit_order)
         print("Checked order:", check.confirmation_id, check.transaction_fee)
 
-        # Uncomment to place, modify, and cancel a live order:
+        # WARNING: Uncommenting below executes REAL financial orders.
+        # Import TRADE_OPERATIONS from degiro_connector.trading.operations and
+        # add it to allowed_operations only when ready:
         # confirmed = client.orders.confirm(check.checked_order)
         # client.orders.update(
         #     confirmed.order_id,

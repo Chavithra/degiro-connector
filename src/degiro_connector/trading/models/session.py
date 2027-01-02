@@ -1,11 +1,12 @@
 from dataclasses import dataclass, field
 
+# Delimiters of a URL or of a ``Cookie`` header (RFC 6265).
+_FORBIDDEN_SESSION_ID_CHARS = frozenset('";\\,#/?&%')
+
 
 def _is_valid_session_id(value: str) -> bool:
-    if not value:
-        return False
-    return not any(
-        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == ";" for ch in value
+    return bool(value) and all(
+        33 <= ord(ch) <= 126 and ch not in _FORBIDDEN_SESSION_ID_CHARS for ch in value
     )
 
 
@@ -21,8 +22,8 @@ class TradingSession:
             self.session_id
         ):
             raise ValueError(
-                "session_id must be a non-empty string without whitespace, "
-                "control characters, or ';'."
+                "session_id must be a non-empty string of printable ASCII without "
+                'whitespace or any of: " ; \\ , # / ? & %'
             )
         if self.int_account is not None and (
             isinstance(self.int_account, bool)

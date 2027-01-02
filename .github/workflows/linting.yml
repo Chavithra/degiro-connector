@@ -1,6 +1,14 @@
 name: CI
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
+  workflow_call:
   push:
     branches: [ main ]
   pull_request:
@@ -8,11 +16,15 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ['3.10', '3.11', '3.12', '3.13']
+        include:
+          - os: windows-latest
+            python-version: '3.13'
 
     steps:
       - uses: actions/checkout@v4
@@ -27,9 +39,29 @@ jobs:
       - name: Lint with flake8
         run: |
           flake8 src tests examples --ignore=E203,E704,W503 --count --show-source --statistics --max-line-length=89
+      - name: Check formatting with black
+        run: |
+          black --check src tests examples
       - name: Typecheck with mypy
         run: |
-          mypy src
+          mypy src tests examples
       - name: Test with pytest
         run: |
           pytest -m "not network"
+      - name: Verify core-only install and build distributions
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          python -m venv /tmp/core-only-venv
+          /tmp/core-only-venv/bin/pip install --upgrade pip
+          /tmp/core-only-venv/bin/pip install . pytest pytest-mock
+          /tmp/core-only-venv/bin/python -c "import degiro_connector.trading, degiro_connector.quotecast"
+          /tmp/core-only-venv/bin/pytest -m "not network and not cli" --ignore=tests/degiro_connector/cli -q
+          set +e
+          /tmp/core-only-venv/bin/degiro-connector trading --help >/dev/null 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 2
+          python -m pip install build twine
+          python -m build
+          twine check dist/*
+          rm -rf dist /tmp/core-only-venv

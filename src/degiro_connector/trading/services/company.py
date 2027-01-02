@@ -5,6 +5,7 @@ from degiro_connector.core.exceptions import (
     DeGiroTransportError,
     DeGiroValidationError,
 )
+from degiro_connector.core.http import decode_response_text, redact_request_error
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.company import CompanyProfile, CompanyRatios
 from degiro_connector.trading.models.company_logo import CompanyLogo
@@ -31,6 +32,23 @@ def get_company_logo_url(product_isin: str) -> str:
     return f"{urls.COMPANY_LOGO}/{encoded_isin}"
 
 
+def _extract_logo_content_type(response: requests.Response) -> str:
+    content_type = (
+        response.headers.get("Content-Type", "application/octet-stream")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    ) or "application/octet-stream"
+    if not content_type.startswith("image/") and (
+        content_type != "application/octet-stream"
+    ):
+        raise DeGiroValidationError(
+            raw_data=decode_response_text(response),
+            cause=ValueError(f"Unexpected company logo content type: {content_type}"),
+        )
+    return content_type
+
+
 def get_company_logo(
     product_isin: str,
     *,
@@ -45,39 +63,30 @@ def get_company_logo(
         None if owns_http_session else (missing_default_headers(active_session) or None)
     )
     try:
+        failure: requests.RequestException | None = None
         try:
-            response = active_session.get(
-                url,
-                headers=headers,
-                timeout=request_timeout,
-            )
+            response = active_session.get(url, headers=headers, timeout=request_timeout)
         except requests.RequestException as exc:
-            raise DeGiroTransportError(str(exc), exc) from exc
+            failure = redact_request_error(exc, "")
+        if failure is not None:
+            # Raised outside ``except`` so the raw error is not kept as context.
+            raise DeGiroTransportError(str(failure), failure) from failure
 
-        if not response.ok:
+        if not 200 <= response.status_code < 300:
             raise DeGiroHTTPError(
                 status_code=response.status_code,
                 url=url,
-                response_text=response.text,
+                response_text=decode_response_text(response),
             )
-
-        content_type = (
-            response.headers.get("Content-Type", "application/octet-stream")
-            .split(";", 1)[0]
-            .strip()
-            .lower()
-        ) or "application/octet-stream"
-        if not content_type.startswith("image/") and (
-            content_type != "application/octet-stream"
-        ):
+        if not response.content:
             raise DeGiroValidationError(
-                raw_data=response.text,
-                cause=ValueError(
-                    f"Unexpected company logo content type: {content_type}"
-                ),
+                raw_data="",
+                cause=ValueError("Company logo response was empty."),
             )
-
-        return CompanyLogo(content=response.content, content_type=content_type)
+        return CompanyLogo(
+            content=response.content,
+            content_type=_extract_logo_content_type(response),
+        )
     finally:
         if owns_http_session:
             active_session.close()

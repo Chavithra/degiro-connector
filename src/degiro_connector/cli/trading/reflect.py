@@ -5,13 +5,11 @@ from __future__ import annotations
 import copy
 import functools
 import inspect
-import json
 import operator
 import re
-import sys
 import types
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import (
@@ -31,14 +29,36 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
-    PydanticInvalidForJsonSchema,
     TypeAdapter,
     create_model,
 )
 
-from degiro_connector.cli.output import emit_result, validate_output_options
+from degiro_connector.cli.base import validate_timeout
+from degiro_connector.cli.json_input import load_json_source, safe_json_schema
+from degiro_connector.cli.output import (
+    ResultOutputError,
+    UnknownOutcomeError,
+    emit_result,
+    validate_output_options,
+)
 from degiro_connector.cli.presets import list_presets_for_command, load_user_presets
-from degiro_connector.cli.runtime import CliContext, get_context, open_trading_client
+from degiro_connector.cli.trading.runtime import (
+    CliContext,
+    get_context,
+    open_trading_client,
+    resolve_allowed_operations,
+)
+from degiro_connector.core.exceptions import (
+    DeGiroHTTPError,
+    DeGiroTransportError,
+    DeGiroValidationError,
+    OperationNotAllowedError,
+)
+from degiro_connector.trading.operations import (
+    Operation,
+    TRADE_OPERATIONS,
+    WORKSPACE_WRITE_OPERATIONS,
+)
 from degiro_connector.trading.services import (
     AccountService,
     CompanyService,
@@ -51,6 +71,10 @@ from degiro_connector.trading.services import (
     SecuritiesLendingService,
     get_company_logo,
     get_company_logo_url,
+)
+
+_STATE_CHANGING_COMMANDS: frozenset[str] = frozenset(
+    op.value for op in TRADE_OPERATIONS | WORKSPACE_WRITE_OPERATIONS
 )
 
 SERVICE_REGISTRY: dict[str, tuple[str, type[Any]]] = {
@@ -144,10 +168,6 @@ def _is_list_of_models(annotation: Any) -> bool:
     return False
 
 
-def _is_enum_type(annotation: Any) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, Enum)
-
-
 def _enum_class_for_annotation(annotation: Any) -> type[Enum] | None:
     if isinstance(annotation, type) and issubclass(annotation, Enum):
         return annotation
@@ -160,22 +180,29 @@ def _enum_class_for_annotation(annotation: Any) -> type[Enum] | None:
     return None
 
 
+def _match_enum_str(enum_cls: type[Enum], value: str) -> Any:
+    for member in enum_cls:
+        if str(member.value) == value:
+            return member
+    norm = value.upper().replace("-", "_")
+    return enum_cls.__members__.get(norm, value)
+
+
+def _normalize_enum_value(enum_cls: type[Enum], value: Any) -> Any:
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        return _match_enum_str(enum_cls, value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        for member in enum_cls:
+            if member.value == value:
+                return member
+    return value
+
+
 def _make_enum_normalizer(enum_cls: type[Enum]) -> Callable[[Any], Any]:
     def _normalize(value: Any) -> Any:
-        if isinstance(value, enum_cls):
-            return value
-        if isinstance(value, str):
-            for member in enum_cls:
-                if str(member.value) == value:
-                    return member
-            norm = value.upper().replace("-", "_")
-            if norm in enum_cls.__members__:
-                return enum_cls.__members__[norm]
-        elif isinstance(value, int) and not isinstance(value, bool):
-            for member in enum_cls:
-                if member.value == value:
-                    return member
-        return value
+        return _normalize_enum_value(enum_cls, value)
 
     return _normalize
 
@@ -241,27 +268,12 @@ def _unwrap_model_arg(value: Any, real_cls: type[BaseModel]) -> Any:
     return real_cls.model_validate(value)
 
 
-def _load_json_source(raw: str) -> Any:
-    if raw == "-":
-        return json.loads(sys.stdin.read())
-    if raw.startswith("@"):
-        path_str = raw[1:]
-        if not path_str:
-            raise ValueError("JSON file reference '@' requires a file path.")
-        try:
-            text = Path(path_str).expanduser().read_text(encoding="utf-8")
-        except OSError as exc:
-            raise ValueError(f"Cannot read JSON file '{path_str}': {exc}") from exc
-        return json.loads(text)
-    return json.loads(raw)
-
-
 def _json_list_converter(type_: Any, tokens: list[Token]) -> Any:
     if len(tokens) == 1:
-        parsed = _load_json_source(tokens[0].value)
+        parsed = load_json_source(tokens[0].value)
     else:
-        parsed = [_load_json_source(t.value) for t in tokens]
-    return TypeAdapter(type_).validate_python(parsed)
+        parsed = [load_json_source(t.value) for t in tokens]
+    return _validate_json(parsed, type_)
 
 
 def _is_list_of_scalars(annotation: Any) -> bool:
@@ -272,72 +284,80 @@ def _is_list_of_scalars(annotation: Any) -> bool:
     return False
 
 
+def _rewrite_param_for_cli(
+    p: inspect.Parameter,
+    ann: Any,
+    *,
+    model_param_count: int,
+    real_models: dict[str, tuple[type[BaseModel], bool]],
+) -> inspect.Parameter:
+    base_ann, is_opt = _unwrap_optional(ann)
+    default = p.default
+    if _is_model_type(base_ann) and model_param_count == 1:
+        cli_model = _make_cli_model(base_ann)
+        real_models[p.name] = (base_ann, is_opt)
+        if is_opt or _all_fields_optional(cli_model):
+            ann = Annotated[cli_model | None, Parameter(name="*")]
+            if default is inspect.Parameter.empty:
+                default = None
+        else:
+            ann = Annotated[cli_model, Parameter(name="*")]
+    elif _is_list_of_models(ann):
+        ann = Annotated[
+            ann,
+            Parameter(converter=_json_list_converter, json_list=False),
+        ]
+    elif _is_list_of_scalars(ann):
+        ann = Annotated[ann, Parameter(consume_multiple=True)]
+    elif (wrapped_enum := _wrap_enum_annotation(base_ann, is_opt)) is not None:
+        ann = wrapped_enum
+    return inspect.Parameter(name=p.name, kind=p.kind, default=default, annotation=ann)
+
+
+def _resolve_request_timeout(explicit: Mapping[str, Any], ctx: CliContext) -> float:
+    """Validate an explicit ``request_timeout``, or use the global ``--timeout``."""
+    value = explicit.get("request_timeout")
+    return ctx.request_timeout if value is None else validate_timeout(value)
+
+
+def _unwrap_model_args(
+    call_kwargs: dict[str, Any],
+    real_models: dict[str, tuple[type[BaseModel], bool]],
+) -> None:
+    """Turn the models built from CLI flags back into the library's own."""
+    for name, (real_cls, is_optional) in real_models.items():
+        value = call_kwargs.get(name)
+        if value is None and not is_optional:
+            value = {}
+        call_kwargs[name] = _unwrap_model_arg(value, real_cls)
+
+
 def _make_proxy(spec: CommandSpec) -> Callable[..., Any]:
     real_models: dict[str, tuple[type[BaseModel], bool]] = {}
-    new_params: list[inspect.Parameter] = []
+    annotations = {p.name: spec.param_types.get(p.name, Any) for p in spec.params}
     model_param_count = sum(
-        1
-        for p in spec.params
-        if _is_model_type(_unwrap_optional(spec.param_types.get(p.name, Any))[0])
+        _is_model_type(_unwrap_optional(ann)[0]) for ann in annotations.values()
     )
-
-    for p in spec.params:
-        ann = spec.param_types.get(p.name, Any)
-        base_ann, is_opt = _unwrap_optional(ann)
-        default = p.default
-        kind = p.kind
-
-        if _is_model_type(base_ann) and model_param_count == 1:
-            cli_model = _make_cli_model(base_ann)
-            real_models[p.name] = (base_ann, is_opt)
-            needs_none_default = is_opt or _all_fields_optional(cli_model)
-            if needs_none_default:
-                ann = Annotated[cli_model | None, Parameter(name="*")]
-                if default is inspect.Parameter.empty:
-                    default = None
-            else:
-                ann = Annotated[cli_model, Parameter(name="*")]
-        elif _is_list_of_models(ann):
-            ann = Annotated[
-                ann,
-                Parameter(converter=_json_list_converter, json_list=False),
-            ]
-        elif _is_list_of_scalars(ann):
-            ann = Annotated[ann, Parameter(consume_multiple=True)]
-        elif (wrapped_enum := _wrap_enum_annotation(base_ann, is_opt)) is not None:
-            ann = wrapped_enum
-
-        new_params.append(
-            inspect.Parameter(
-                name=p.name,
-                kind=kind,
-                default=default,
-                annotation=ann,
-            )
+    new_params = [
+        _rewrite_param_for_cli(
+            p,
+            annotations[p.name],
+            model_param_count=model_param_count,
+            real_models=real_models,
         )
-
+        for p in spec.params
+    ]
     sig = inspect.Signature(new_params)
-    accepts_timeout = "request_timeout" in sig.parameters
 
     def _runner(*args: Any, **kwargs: Any) -> Any:
         ctx = get_context()
         bound = sig.bind(*args, **kwargs)
-        explicit_timeout = "request_timeout" in bound.arguments
+        explicit = dict(bound.arguments)
         bound.apply_defaults()
         call_kwargs = dict(bound.arguments)
-
-        for name, (real_cls, orig_is_opt) in real_models.items():
-            val = call_kwargs.get(name)
-            if val is None and not orig_is_opt:
-                call_kwargs[name] = real_cls.model_validate({})
-            else:
-                call_kwargs[name] = _unwrap_model_arg(val, real_cls)
-
-        if accepts_timeout and (
-            not explicit_timeout or call_kwargs.get("request_timeout") is None
-        ):
-            call_kwargs["request_timeout"] = ctx.request_timeout
-
+        _unwrap_model_args(call_kwargs, real_models)
+        if "request_timeout" in sig.parameters:
+            call_kwargs["request_timeout"] = _resolve_request_timeout(explicit, ctx)
         _invoke_spec(spec, call_kwargs, ctx)
 
     _runner.__signature__ = sig  # type: ignore[attr-defined]
@@ -349,6 +369,17 @@ def _make_proxy(spec: CommandSpec) -> Callable[..., Any]:
     return _runner
 
 
+def _changes_state(spec: CommandSpec) -> bool:
+    return f"{spec.client_attr}.{spec.method_name}" in _STATE_CHANGING_COMMANDS
+
+
+def _is_outcome_unknown(exc: Exception) -> bool:
+    """Return True when DEGIRO may have applied the request despite *exc*."""
+    if isinstance(exc, DeGiroHTTPError):
+        return exc.status_code >= 500
+    return isinstance(exc, (DeGiroTransportError, DeGiroValidationError))
+
+
 def _invoke_spec(
     spec: CommandSpec,
     call_kwargs: dict[str, Any],
@@ -357,7 +388,12 @@ def _invoke_spec(
     command_id = ".".join(spec.path)
     validate_output_options(ctx, command_id=command_id)
     result = _execute_spec(spec, call_kwargs, ctx)
-    emit_result(result, ctx=ctx, command_id=command_id)
+    try:
+        emit_result(result, ctx=ctx, command_id=command_id)
+    except Exception as exc:
+        if not _changes_state(spec):
+            raise
+        raise ResultOutputError(command_id, result, exc) from exc
     return result
 
 
@@ -369,9 +405,25 @@ def _execute_spec(
     if spec.client_attr is None:
         return spec.callable_obj(**call_kwargs)
 
+    op_name = f"{spec.client_attr}.{spec.method_name}"
+    try:
+        op = Operation(op_name)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Service method '{op_name}' is not mapped to an Operation."
+        ) from exc
+    allowed = resolve_allowed_operations(ctx)
+    if allowed is not None and op not in allowed:
+        raise OperationNotAllowedError(op, url=op.value)
+
     with open_trading_client(ctx) as client:
         service = getattr(client, spec.client_attr)
-        return getattr(service, spec.method_name)(**call_kwargs)
+        try:
+            return getattr(service, spec.method_name)(**call_kwargs)
+        except Exception as exc:
+            if not (_changes_state(spec) and _is_outcome_unknown(exc)):
+                raise
+            raise UnknownOutcomeError(".".join(spec.path), exc) from exc
 
 
 def _first_doc_line(doc: str | None) -> str:
@@ -412,56 +464,41 @@ def _register_callable(
     func: Callable[..., Any],
 ) -> None:
     params, hints, return_type = _resolve_callable_info(func)
-    union_target = next(
-        (
-            (p.name, members)
-            for p in params
-            if (members := _model_union_members(hints.get(p.name)))
-        ),
-        None,
+    spec = CommandSpec(
+        path=(*group_path, cmd_name),
+        client_attr=client_attr,
+        method_name=method_name,
+        callable_obj=func,
+        params=params,
+        param_types={p.name: hints.get(p.name, Any) for p in params},
+        return_type=return_type,
+        doc=func.__doc__,
     )
 
-    if union_target is None:
-        path = (*group_path, cmd_name)
-        param_types = {p.name: hints.get(p.name, Any) for p in params}
-        spec = CommandSpec(
-            path=path,
-            client_attr=client_attr,
-            method_name=method_name,
-            callable_obj=func,
-            params=params,
-            param_types=param_types,
-            return_type=return_type,
-            doc=func.__doc__,
-        )
-        catalog[path] = spec
-        target_app.command(_make_proxy(spec), name=cmd_name)
+    def _add(app: cyclopts.App, added: CommandSpec) -> None:
+        catalog[added.path] = added
+        app.command(_make_proxy(added), name=added.path[-1])
+
+    for name, annotation in spec.param_types.items():
+        members = _model_union_members(annotation)
+        if members:
+            break
+    else:
+        _add(target_app, spec)
         return
 
-    param_name, members = union_target
+    # One subcommand per model that the parameter accepts.
     sub_app = cyclopts.App(
-        name=cmd_name,
-        help=_first_doc_line(func.__doc__) or f"{' '.join(group_path)} {cmd_name}",
+        name=cmd_name, help=_first_doc_line(func.__doc__) or " ".join(spec.path)
     )
     for model_cls in members:
-        v_name = _variant_name(model_cls)
-        path = (*group_path, cmd_name, v_name)
-        param_types = {
-            p.name: (model_cls if p.name == param_name else hints.get(p.name, Any))
-            for p in params
-        }
-        spec = CommandSpec(
-            path=path,
-            client_attr=client_attr,
-            method_name=method_name,
-            callable_obj=func,
-            params=params,
-            param_types=param_types,
-            return_type=return_type,
+        variant = replace(
+            spec,
+            path=(*spec.path, _variant_name(model_cls)),
+            param_types={**spec.param_types, name: model_cls},
             doc=model_cls.__doc__ or func.__doc__,
         )
-        catalog[path] = spec
-        sub_app.command(_make_proxy(spec), name=v_name)
+        _add(sub_app, variant)
     target_app.command(sub_app)
 
 
@@ -521,65 +558,112 @@ def resolve_command_spec(
     return catalog.get(tokens)
 
 
+def _normalize_json(value: Any, annotation: Any) -> Any:
+    """Replace Enum names by members, so that JSON accepts what flags accept."""
+    base, _ = _unwrap_optional(annotation)
+    if _is_model_type(base) and isinstance(value, dict):
+        return _normalize_model_json(value, base)
+    if get_origin(base) is list and isinstance(value, list):
+        item_type = get_args(base)[0]
+        return [_normalize_json(item, item_type) for item in value]
+    enum_cls = _enum_class_for_annotation(base)
+    return value if enum_cls is None else _normalize_enum_value(enum_cls, value)
+
+
+def _normalize_model_json(
+    value: dict[str, Any], model_cls: type[BaseModel]
+) -> dict[str, Any]:
+    annotations = {
+        key: info.annotation
+        for name, info in model_cls.model_fields.items()
+        for key in (name, info.alias, info.validation_alias)
+        if isinstance(key, str)
+    }
+    return {
+        key: _normalize_json(item, annotations.get(key)) for key, item in value.items()
+    }
+
+
+def _validate_json(value: Any, annotation: Any) -> Any:
+    """Validate *value* with the real type, so that all its validators run."""
+    if isinstance(value, bool) and not (
+        {Any, bool} & {annotation, *get_args(annotation)}
+    ):
+        # Pydantic would turn it into 0 or 1, a valid id.
+        raise ValueError("Expected a value other than a boolean.")
+    return TypeAdapter(annotation).validate_python(_normalize_json(value, annotation))
+
+
+def _extract_single_json_kwarg(
+    only: inspect.Parameter,
+    p_type: Any,
+    payload: Any,
+) -> dict[str, Any]:
+    if (
+        isinstance(payload, dict)
+        and payload == {}
+        and (only.default is not inspect.Parameter.empty)
+    ):
+        return {}
+    raw_val = (
+        payload[only.name]
+        if isinstance(payload, dict) and set(payload.keys()) == {only.name}
+        else payload
+    )
+    return {only.name: _validate_json(raw_val, p_type)}
+
+
+def _validate_json_object_keys(spec: CommandSpec, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Command '{' '.join(spec.path)}' expects a JSON object "
+            f"with keys: {[p.name for p in spec.params]}."
+        )
+    allowed_keys = {p.name for p in spec.params}
+    unknown = sorted(set(payload.keys()) - allowed_keys)
+    if unknown:
+        raise ValueError(
+            f"Unknown JSON parameter(s) {unknown} for "
+            f"'{' '.join(spec.path)}'. Expected keys: {sorted(allowed_keys)}."
+        )
+    return payload
+
+
+def _extract_json_call_kwargs(
+    spec: CommandSpec,
+    payload: Any,
+) -> dict[str, Any]:
+    if len(spec.params) == 1:
+        only = spec.params[0]
+        return _extract_single_json_kwarg(only, spec.param_types[only.name], payload)
+    if len(spec.params) == 0:
+        if payload not in (None, {}):
+            raise ValueError(f"Command '{' '.join(spec.path)}' accepts no parameters.")
+        return {}
+    obj = _validate_json_object_keys(spec, payload)
+    call_kwargs: dict[str, Any] = {}
+    for p in spec.params:
+        if p.name in obj:
+            call_kwargs[p.name] = _validate_json(obj[p.name], spec.param_types[p.name])
+        elif p.default is inspect.Parameter.empty:
+            raise ValueError(
+                f"Missing required JSON parameter '{p.name}' "
+                f"for '{' '.join(spec.path)}'."
+            )
+    return call_kwargs
+
+
 def invoke_command_with_json(
     spec: CommandSpec,
     raw_json: str,
     ctx: CliContext,
 ) -> Any:
     """Validate a JSON payload against ``spec`` and invoke the target callable."""
-    payload = _load_json_source(raw_json)
-    call_kwargs: dict[str, Any] = {}
-
-    if len(spec.params) == 1:
-        only = spec.params[0]
-        p_type = spec.param_types[only.name]
-        if isinstance(payload, dict) and set(payload.keys()) == {only.name}:
-            raw_val = payload[only.name]
-        else:
-            raw_val = payload
-        call_kwargs[only.name] = TypeAdapter(p_type).validate_python(raw_val)
-    elif len(spec.params) == 0:
-        if payload not in (None, {}):
-            raise ValueError(f"Command '{' '.join(spec.path)}' accepts no parameters.")
-    else:
-        if not isinstance(payload, dict):
-            raise ValueError(
-                f"Command '{' '.join(spec.path)}' expects a JSON object "
-                f"with keys: {[p.name for p in spec.params]}."
-            )
-        allowed_keys = {p.name for p in spec.params}
-        unknown = sorted(set(payload.keys()) - allowed_keys)
-        if unknown:
-            raise ValueError(
-                f"Unknown JSON parameter(s) {unknown} for "
-                f"'{' '.join(spec.path)}'. Expected keys: {sorted(allowed_keys)}."
-            )
-        for p in spec.params:
-            if p.name in payload:
-                p_type = spec.param_types[p.name]
-                call_kwargs[p.name] = TypeAdapter(p_type).validate_python(
-                    payload[p.name]
-                )
-            elif p.default is inspect.Parameter.empty:
-                raise ValueError(
-                    f"Missing required JSON parameter '{p.name}' "
-                    f"for '{' '.join(spec.path)}'."
-                )
-
-    if "request_timeout" in spec.param_types and (
-        "request_timeout" not in call_kwargs or call_kwargs["request_timeout"] is None
-    ):
-        call_kwargs["request_timeout"] = ctx.request_timeout
-
+    payload = load_json_source(raw_json)
+    call_kwargs = _extract_json_call_kwargs(spec, payload)
+    if "request_timeout" in spec.param_types:
+        call_kwargs["request_timeout"] = _resolve_request_timeout(call_kwargs, ctx)
     return _invoke_spec(spec, call_kwargs, ctx)
-
-
-def _safe_json_schema(annotation: Any) -> dict[str, Any]:
-    try:
-        return TypeAdapter(annotation).json_schema()
-    except PydanticInvalidForJsonSchema as exc:
-        name = getattr(annotation, "__name__", repr(annotation))
-        return {"type": "object", "title": name, "note": str(exc)}
 
 
 def build_schema_output(
@@ -587,13 +671,14 @@ def build_schema_output(
     target: str | None = None,
     *,
     query_presets_file: Path | None = None,
+    cli_prefix: str = "degiro-connector trading",
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Return a command index or Pydantic JSON Schema for one command."""
     if target is None:
         return [
             {
                 "command": ".".join(path),
-                "cli": f"degiro-connector {' '.join(path)}",
+                "cli": f"{cli_prefix} {' '.join(path)}",
                 "summary": _first_doc_line(spec.doc),
                 "requires_auth": spec.client_attr is not None,
             }
@@ -605,12 +690,12 @@ def build_schema_output(
     if spec is None:
         raise ValueError(
             f"Unknown command '{target}'. "
-            "Run 'degiro-connector schema' to list available commands."
+            f"Run '{cli_prefix} schema' to list available commands."
         )
 
     parameters: dict[str, Any] = {}
     for p in spec.params:
-        schema = _safe_json_schema(spec.param_types[p.name])
+        schema = safe_json_schema(spec.param_types[p.name])
         schema["required"] = p.default is inspect.Parameter.empty
         parameters[p.name] = schema
 
@@ -632,10 +717,10 @@ def build_schema_output(
 
     return {
         "command": command_id,
-        "cli": f"degiro-connector {' '.join(spec.path)}",
+        "cli": f"{cli_prefix} {' '.join(spec.path)}",
         "summary": _first_doc_line(spec.doc),
         "requires_auth": spec.client_attr is not None,
         "parameters": parameters,
-        "returns": _safe_json_schema(spec.return_type),
+        "returns": safe_json_schema(spec.return_type),
         "query_presets": query_presets,
     }

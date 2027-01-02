@@ -1,3 +1,4 @@
+from degiro_connector.core.http import require_positive_int
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.agenda import Agenda, AgendaRequest
 from degiro_connector.trading.models.news import (
@@ -55,6 +56,13 @@ class NewsService:
         *,
         product_list: list[int] | None = None,
     ) -> TopNewsPreview:
+        if product_list is not None:
+            if not product_list:
+                raise ValueError("product_list must not be empty.")
+            product_list = [
+                require_positive_int(product_id, name="product_list item")
+                for product_id in product_list
+            ]
         res = self._transport.request(
             method="GET",
             url=urls.TOP_NEWS_PREVIEW,

@@ -193,6 +193,20 @@ def pytest_runtest_makereport(
 
 
 @pytest.fixture(autouse=True)
+def _offline_guard(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail a test that reaches the network without ``@pytest.mark.network``."""
+    if request.node.get_closest_marker("network") is not None:
+        return
+
+    def _refuse(host: object, *_args: object, **_kwargs: object) -> None:
+        raise AssertionError(f"Mock the request to {host!r} or use mark.network.")
+
+    monkeypatch.setattr("socket.getaddrinfo", _refuse)
+
+
+@pytest.fixture(autouse=True)
 def _network_rate_limit_guard(request: pytest.FixtureRequest) -> None:
     """Apply random jitter between network tests and abort if the API blocks us."""
     if request.node.get_closest_marker("network") is None:
@@ -224,7 +238,7 @@ def sleep_network_delay(request: pytest.FixtureRequest) -> Callable[[], float]:
     return _sleep
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture(scope="session")  # read before the CLI tests clear DEGIRO_* vars
 def user_token(request: pytest.FixtureRequest) -> int:
     token = request.config.getoption("--user-token")
     if token is None:
@@ -247,12 +261,16 @@ def credentials(request: pytest.FixtureRequest) -> Credentials:
     password = request.config.getoption("--password") or os.environ.get(
         "DEGIRO_PASSWORD"
     )
-    totp_secret_key = request.config.getoption("--totp-secret-key") or os.environ.get(
-        "DEGIRO_TOTP_SECRET"
+    totp_secret_key = (
+        request.config.getoption("--totp-secret-key")
+        or os.environ.get("DEGIRO_TOTP_SECRET")
+        or None
     )
-    one_time_password = request.config.getoption(
-        "--one-time-password"
-    ) or os.environ.get("DEGIRO_ONE_TIME_PASSWORD")
+    one_time_password = (
+        request.config.getoption("--one-time-password")
+        or os.environ.get("DEGIRO_ONE_TIME_PASSWORD")
+        or None
+    )
 
     if not username or not password:
         pytest.skip(

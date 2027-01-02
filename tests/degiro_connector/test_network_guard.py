@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-import importlib.util
-import os
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from types import ModuleType
 
 import pytest
-import requests
 
 from degiro_connector.core.exceptions import (
     CaptchaRequiredError,
     DeGiroHTTPError,
     MaintenanceError,
 )
-from degiro_connector.trading.models.credentials import Credentials
-from degiro_connector.trading.models.session import TradingSession
 
+pytest_plugins = ["pytester"]
 pytestmark = pytest.mark.trading
+
+HERE = Path(__file__).parent
+DELAY = ("--network-min-delay-seconds=0.4", "--network-max-delay-seconds=0.4")
 
 
 @pytest.fixture(scope="module")
@@ -64,249 +62,241 @@ def test_compute_network_delay_bounds(root_conftest: ModuleType) -> None:
         assert 0.25 <= delay <= 0.75
 
 
-def test_resolve_network_delay_bounds_validation(
-    root_conftest: ModuleType,
+@pytest.fixture
+def project(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty project using this repository's conftest, without any credentials."""
+    for name in (
+        "SESSION_ID",
+        "INT_ACCOUNT",
+        "USERNAME",
+        "PASSWORD",
+        "TOTP_SECRET",
+        "ONE_TIME_PASSWORD",
+        "NETWORK_MIN_DELAY_SECONDS",
+        "NETWORK_MAX_DELAY_SECONDS",
+    ):
+        monkeypatch.delenv(f"DEGIRO_{name}", raising=False)
+    pytester.makeini("[pytest]\nmarkers =\n    network\n")
+    pytester.makeconftest((HERE / "conftest.py").read_text(encoding="utf-8"))
+    return pytester.path
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    recorded: list[float] = []
+    monkeypatch.setattr("time.sleep", recorded.append)
+    return recorded
+
+
+@pytest.fixture
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _request(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a request was sent")
+
+    monkeypatch.setattr("requests.Session.request", _request)
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--network-min-delay-seconds=-0.1"], "must be >= 0"),
+        (
+            ["--network-min-delay-seconds=2", "--network-max-delay-seconds=1"],
+            "must be <=",
+        ),
+    ],
+)
+def test_invalid_delay_options_stop_the_run(
+    flags: list[str], message: str, project: Path, pytester: pytest.Pytester
+) -> None:
+    result = pytester.runpytest_inprocess(*flags)
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines([f"*{message}*"])
+
+
+def test_network_tests_are_spaced_and_stop_once_blocked(
+    project: Path, pytester: pytest.Pytester, sleeps: list[float]
+) -> None:
+    pytester.makepyfile("""
+        import pytest
+        from degiro_connector.core.exceptions import CaptchaRequiredError
+
+        def test_offline_1(): pass
+        @pytest.mark.network
+        def test_first(): pass
+        def test_offline_2(): pass
+        @pytest.mark.network
+        def test_blocked(): raise CaptchaRequiredError("captcha")
+        @pytest.mark.network
+        def test_never_runs(): raise AssertionError
+        def test_offline_3(): pass
+        """)
+    result = pytester.runpytest_inprocess("-rs", *DELAY)
+    result.assert_outcomes(passed=4, failed=1, skipped=1)
+    result.stdout.fnmatch_lines(["*Skipping remaining network tests*CAPTCHA*"])
+    assert sleeps == [0.4]  # not before the first one, nor when skipping
+
+
+def test_only_network_tests_can_reach_the_network(
+    project: Path, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("socket.getaddrinfo", lambda *_a, **_k: ["resolved"])
+    pytester.makepyfile("""
+        import socket
+        import pytest
+        import requests
+
+        def test_offline():
+            with pytest.raises(AssertionError, match="mark.network"):
+                requests.get("https://trader.degiro.nl", timeout=1)
+
+        @pytest.mark.network
+        def test_live():
+            assert socket.getaddrinfo("trader.degiro.nl", 443) == ["resolved"]
+        """)
+    pytester.runpytest_inprocess().assert_outcomes(passed=2)
+
+
+def test_delay_bounds_can_come_from_the_environment(
+    project: Path,
+    pytester: pytest.Pytester,
+    sleeps: list[float],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _make_cfg(opt_min: float | None, opt_max: float | None) -> SimpleNamespace:
-        opts = {
-            "--network-min-delay-seconds": opt_min,
-            "--network-max-delay-seconds": opt_max,
-        }
-        return SimpleNamespace(getoption=opts.get)
-
-    monkeypatch.delenv("DEGIRO_NETWORK_MIN_DELAY_SECONDS", raising=False)
-    monkeypatch.delenv("DEGIRO_NETWORK_MAX_DELAY_SECONDS", raising=False)
-    assert root_conftest._resolve_network_delay_bounds(_make_cfg(None, None)) == (
-        root_conftest.DEFAULT_NETWORK_MIN_DELAY_SECONDS,
-        root_conftest.DEFAULT_NETWORK_MAX_DELAY_SECONDS,
-    )
-
-    monkeypatch.setenv("DEGIRO_NETWORK_MIN_DELAY_SECONDS", "0.2")
-    monkeypatch.setenv("DEGIRO_NETWORK_MAX_DELAY_SECONDS", "0.8")
-    assert root_conftest._resolve_network_delay_bounds(_make_cfg(None, None)) == (
-        0.2,
-        0.8,
-    )
-    assert root_conftest._resolve_network_delay_bounds(_make_cfg(0.0, 0.0)) == (
-        0.0,
-        0.0,
-    )
-
-    with pytest.raises(pytest.UsageError, match="must be >= 0"):
-        root_conftest._resolve_network_delay_bounds(_make_cfg(-0.1, 1.0))
-
-    with pytest.raises(pytest.UsageError, match="must be <="):
-        root_conftest._resolve_network_delay_bounds(_make_cfg(2.0, 1.0))
+    monkeypatch.setenv("DEGIRO_NETWORK_MIN_DELAY_SECONDS", "0.3")
+    monkeypatch.setenv("DEGIRO_NETWORK_MAX_DELAY_SECONDS", "0.3")
+    pytester.makepyfile("""
+        def test_sleep(sleep_network_delay):
+            assert sleep_network_delay() in (0.0, 0.3)
+        """)
+    pytester.runpytest_inprocess().assert_outcomes(passed=1)
+    zero = ("--network-min-delay-seconds=0", "--network-max-delay-seconds=0")
+    pytester.runpytest_inprocess(*zero).assert_outcomes(passed=1)
+    assert sleeps == [0.3]
 
 
-def test_network_rate_limit_guard_skips_offline_and_sleeps_between_network_tests(
-    root_conftest: ModuleType,
+def test_trading_session_reuses_an_existing_session_id(
+    project: Path,
+    pytester: pytest.Pytester,
+    no_network: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sleeps: list[float] = []
-    monkeypatch.setattr(root_conftest.time, "sleep", sleeps.append)
-
-    stash: dict[object, object] = {
-        root_conftest._BLOCKED_REASON_KEY: None,
-        root_conftest._NETWORK_TEST_SEEN_KEY: False,
-    }
-    opts = {"--network-min-delay-seconds": 0.4, "--network-max-delay-seconds": 0.4}
-    config = SimpleNamespace(stash=stash, getoption=opts.get)
-
-    offline_req = SimpleNamespace(
-        config=config,
-        node=SimpleNamespace(get_closest_marker=lambda _name: None),
-    )
-    network_req = SimpleNamespace(
-        config=config,
-        node=SimpleNamespace(get_closest_marker=lambda _name: object()),
-    )
-
-    guard_fn = root_conftest._network_rate_limit_guard.__wrapped__
-
-    # Offline tests never sleep or mark network state
-    guard_fn(offline_req)
-    assert sleeps == []
-    assert stash[root_conftest._NETWORK_TEST_SEEN_KEY] is False
-
-    # First network test runs immediately without sleeping
-    guard_fn(network_req)
-    assert sleeps == []
-    assert stash[root_conftest._NETWORK_TEST_SEEN_KEY] is True
-
-    # Second network test sleeps before running
-    guard_fn(network_req)
-    assert sleeps == [0.4]
-
-    # Once blocked, subsequent network tests skip immediately without sleeping
-    stash[root_conftest._BLOCKED_REASON_KEY] = "DEGIRO requested a CAPTCHA"
-    with pytest.raises(pytest.skip.Exception, match="CAPTCHA"):
-        guard_fn(network_req)
-    assert sleeps == [0.4]
-
-
-def test_trading_session_reuses_session_id_without_login_or_logout(
-    root_conftest: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    auth_mock = Mock()
-    logout_mock = Mock()
-    monkeypatch.setattr(root_conftest, "authenticate", auth_mock)
-    monkeypatch.setattr(root_conftest, "logout", logout_mock)
     monkeypatch.setenv("DEGIRO_SESSION_ID", "existing-sid")
     monkeypatch.setenv("DEGIRO_INT_ACCOUNT", "123456")
-
-    stash: dict[object, object] = {root_conftest._BLOCKED_REASON_KEY: None}
-    opts = {"--session-id": None, "--int-account": None}
-    req = SimpleNamespace(
-        config=SimpleNamespace(stash=stash, getoption=opts.get),
-        getfixturevalue=Mock(side_effect=AssertionError("should not load credentials")),
-    )
-
-    gen = root_conftest.trading_session.__wrapped__(req)
-    session = next(gen)
-    assert session == TradingSession(session_id="existing-sid", int_account=123456)
-    with pytest.raises(StopIteration):
-        next(gen)
-
-    auth_mock.assert_not_called()
-    logout_mock.assert_not_called()
+    pytester.makepyfile("""
+        def test_session(trading_session):
+            assert trading_session.session_id == "existing-sid"
+            assert trading_session.int_account == 123456
+        """)
+    pytester.runpytest_inprocess().assert_outcomes(passed=1)
 
 
-def test_trading_session_authenticates_once_and_records_block_error(
-    root_conftest: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+def test_refused_login_is_not_repeated(
+    project: Path, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("DEGIRO_SESSION_ID", raising=False)
-    monkeypatch.delenv("DEGIRO_INT_ACCOUNT", raising=False)
+    logins: list[object] = []
 
-    creds = Credentials(username="alice", password="secret")
-    stash: dict[object, object] = {root_conftest._BLOCKED_REASON_KEY: None}
-    opts = {"--session-id": None, "--int-account": None}
-    req = SimpleNamespace(
-        config=SimpleNamespace(stash=stash, getoption=opts.get),
-        getfixturevalue=lambda name: creds if name == "credentials" else None,
-    )
+    def _authenticate(credentials: object, **_kwargs: object) -> None:
+        logins.append(credentials)
+        raise CaptchaRequiredError("captcha required")
 
-    monkeypatch.setattr(
-        root_conftest,
-        "authenticate",
-        Mock(side_effect=CaptchaRequiredError("captcha required")),
-    )
+    monkeypatch.setattr("degiro_connector.trading.authenticate", _authenticate)
+    monkeypatch.setenv("DEGIRO_USERNAME", "alice")
+    monkeypatch.setenv("DEGIRO_PASSWORD", "secret")
+    pytester.makepyfile("""
+        import pytest
 
-    gen = root_conftest.trading_session.__wrapped__(req)
-    with pytest.raises(CaptchaRequiredError):
-        next(gen)
+        pytestmark = pytest.mark.network
 
-    assert stash[root_conftest._BLOCKED_REASON_KEY] is not None
-
-
-@pytest.fixture(scope="module")
-def cli_conftest() -> ModuleType:
-    target = Path(__file__).parent / "cli" / "conftest.py"
-    spec = importlib.util.spec_from_file_location("_cli_conftest_under_test", target)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+        def test_1(trading_session): pass
+        def test_2(trading_session): pass
+        """)
+    zero = ("--network-min-delay-seconds=0", "--network-max-delay-seconds=0")
+    result = pytester.runpytest_inprocess(*zero)
+    result.assert_outcomes(errors=2)
+    assert len(logins) == 1
 
 
-def test_sleep_network_delay_respects_bounds_and_zero(
-    root_conftest: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
+def test_empty_optional_credentials_count_as_missing(
+    project: Path, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sleeps: list[float] = []
-    monkeypatch.setattr(root_conftest.time, "sleep", sleeps.append)
-
-    def _make_req(opt_min: float, opt_max: float) -> SimpleNamespace:
-        opts = {
-            "--network-min-delay-seconds": opt_min,
-            "--network-max-delay-seconds": opt_max,
-        }
-        return SimpleNamespace(config=SimpleNamespace(getoption=opts.get))
-
-    sleep_fn = root_conftest.sleep_network_delay.__wrapped__(_make_req(0.3, 0.3))
-    assert sleep_fn() == 0.3
-    assert sleeps == [0.3]
-
-    zero_fn = root_conftest.sleep_network_delay.__wrapped__(_make_req(0.0, 0.0))
-    assert zero_fn() == 0.0
-    assert sleeps == [0.3]
+    monkeypatch.setenv("DEGIRO_USERNAME", "alice")
+    monkeypatch.setenv("DEGIRO_PASSWORD", "secret")
+    monkeypatch.setenv("DEGIRO_TOTP_SECRET", "")
+    monkeypatch.setenv("DEGIRO_ONE_TIME_PASSWORD", "")
+    pytester.makepyfile("""
+        def test_credentials(credentials):
+            assert credentials.totp_secret_key is None
+            assert credentials.one_time_password is None
+        """)
+    pytester.runpytest_inprocess().assert_outcomes(passed=1)
 
 
-def test_isolate_cli_environment_preserves_network_delay_vars(
-    cli_conftest: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.fixture
+def cli_project(project: Path) -> Path:
+    path = project / "cli"
+    path.mkdir()
+    source = (HERE / "cli" / "conftest.py").read_text(encoding="utf-8")
+    (path / "conftest.py").write_text(source, encoding="utf-8")
+    return path
+
+
+def test_cli_tests_do_not_see_the_hosts_configuration(
+    cli_project: Path, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DEGIRO_SESSION_ID", "secret-sid")
     monkeypatch.setenv("DEGIRO_USERNAME", "alice")
+    monkeypatch.setenv("DEGIRO_CONFIG_DIR", "/home/alice/.config/degiro-connector")
     monkeypatch.setenv("DEGIRO_NETWORK_MIN_DELAY_SECONDS", "1.5")
-    monkeypatch.setenv("DEGIRO_NETWORK_MAX_DELAY_SECONDS", "2.5")
+    (cli_project / "test_env.py").write_text("""
+import os
 
-    cli_conftest._isolate_cli_environment.__wrapped__(monkeypatch, tmp_path)
+def test_env(tmp_path):
+    left = {k: v for k, v in os.environ.items() if k.startswith("DEGIRO_")}
+    assert left == {
+        "DEGIRO_CONFIG_DIR": str(tmp_path / "isolated-cfg"),
+        "DEGIRO_NETWORK_MIN_DELAY_SECONDS": "1.5",
+    }
+""")
+    pytester.runpytest_inprocess().assert_outcomes(passed=1)
 
-    assert "DEGIRO_SESSION_ID" not in os.environ
-    assert "DEGIRO_USERNAME" not in os.environ
-    assert os.environ["DEGIRO_NETWORK_MIN_DELAY_SECONDS"] == "1.5"
-    assert os.environ["DEGIRO_NETWORK_MAX_DELAY_SECONDS"] == "2.5"
-    assert os.environ["DEGIRO_CONFIG_DIR"] == str(tmp_path / "isolated-cfg")
 
-
-def test_cli_network_block_guard_reraises_block_errors_only_for_network_tests(
-    cli_conftest: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.cli
+def test_cli_block_errors_stop_network_tests_only(
+    cli_project: Path, pytester: pytest.Pytester
 ) -> None:
-    from degiro_connector.cli import app as cli_app
-    from degiro_connector.cli import main
+    (cli_project / "test_block.py").write_text("""
+import pytest
+import requests
+from degiro_connector.cli import main
 
-    orig_emit_error = cli_app.emit_error
+ARGS = ["trading", "--session-id", "S", "--int-account", "1", "account", "get-config"]
 
-    # Offline test -> no-op
-    offline_req = SimpleNamespace(
-        node=SimpleNamespace(get_closest_marker=lambda _name: None)
-    )
-    cli_conftest._cli_network_block_guard.__wrapped__(offline_req, monkeypatch)
-    assert cli_app.emit_error is orig_emit_error
+def _reply(monkeypatch, status):
+    response = requests.Response()
+    response.status_code = status
+    response._content = b"refused"
+    monkeypatch.setattr("requests.Session.request", lambda *a, **k: response)
 
-    # Network test -> wraps emit_error
-    network_req = SimpleNamespace(
-        node=SimpleNamespace(get_closest_marker=lambda _name: object())
-    )
-    cli_conftest._cli_network_block_guard.__wrapped__(network_req, monkeypatch)
-    assert cli_app.emit_error is not orig_emit_error
+def test_offline(monkeypatch):
+    _reply(monkeypatch, 429)
+    assert main(ARGS) == 1
 
-    # Direct block exceptions propagate instead of returning exit codes
-    with pytest.raises(CaptchaRequiredError):
-        cli_app.emit_error(CaptchaRequiredError("captcha"))
-    with pytest.raises(MaintenanceError):
-        cli_app.emit_error(MaintenanceError("maintenance"))
-    with pytest.raises(DeGiroHTTPError):
-        cli_app.emit_error(DeGiroHTTPError(status_code=429, url="https://example.test"))
+@pytest.mark.network
+def test_server_error(monkeypatch):
+    _reply(monkeypatch, 500)
+    assert main(ARGS) == 1
 
-    # Through main(): HTTP 429 propagates, while HTTP 500 still returns exit code 1
-    monkeypatch.setenv("DEGIRO_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("DEGIRO_SESSION_ID", "SID-TEST")
-    monkeypatch.setenv("DEGIRO_INT_ACCOUNT", "12345")
+@pytest.mark.network
+def test_rate_limited(monkeypatch):
+    _reply(monkeypatch, 429)
+    main(ARGS)
 
-    def _resp(status: int, content: bytes) -> requests.Response:
-        res = requests.Response()
-        res.status_code = status
-        res._content = content
-        return res
-
-    monkeypatch.setattr(
-        requests.Session, "request", lambda *a, **kw: _resp(429, b"rate limited")
-    )
-    with pytest.raises(DeGiroHTTPError) as exc_info:
-        main(["account", "get-config"])
-    assert exc_info.value.status_code == 429
-
-    monkeypatch.setattr(
-        requests.Session, "request", lambda *a, **kw: _resp(500, b"server error")
-    )
-    assert main(["account", "get-config"]) == 1
-    assert "HTTP 500" in capsys.readouterr().err
+@pytest.mark.network
+def test_never_runs():
+    raise AssertionError
+""")
+    zero = ("--network-min-delay-seconds=0", "--network-max-delay-seconds=0")
+    result = pytester.runpytest_inprocess("-rs", *zero)
+    result.assert_outcomes(passed=2, failed=1, skipped=1)
+    result.stdout.fnmatch_lines(["*Skipping remaining network tests*429*"])

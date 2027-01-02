@@ -1,23 +1,26 @@
 import pytest
 
-from degiro_connector.quotecast.models.ticker import TickerRequest
-from degiro_connector.quotecast.tools.chart_fetcher import ChartFetcher
-from degiro_connector.quotecast.tools.ticker_fetcher import TickerFetcher
+from degiro_connector.quotecast import (
+    ChartRequest,
+    Interval,
+    MetricType,
+    ObjectSeries,
+    OhlcSeries,
+    PriceSeries,
+    QuoteSnapshot,
+    QuotecastClient,
+    SeriesSpec,
+    VolumeSeries,
+)
 
 
-# TESTS FEATURES
 @pytest.mark.network
 @pytest.mark.quotecast
-def test_chart(stock_request, user_token):
-    chart_fetcher = ChartFetcher(user_token=user_token)
+def test_chart(stock_request: ChartRequest, user_token: int) -> None:
+    with QuotecastClient(user_token=user_token) as client:
+        chart = client.charts.get(stock_request)
 
-    # FETCH DATA
-    chart = chart_fetcher.get_chart(
-        chart_request=stock_request,
-        raw=True,
-    )
-
-    b_series_0_data_keys = [
+    required_keys = {
         "issueId",
         "companyId",
         "name",
@@ -61,78 +64,73 @@ def test_chart(stock_request, user_token):
         "windowPreviousCloseTime",
         "windowPreviousClosePrice",
         "windowTrend",
-    ]
-
-    # The API may add new fields: only check that none is missing
-    missing_keys = set(b_series_0_data_keys) - set(chart["series"][0]["data"])
-
-    assert not missing_keys
-    assert chart["requestid"] == "1"
-    assert chart["resolution"] == stock_request.resolution.value
-    assert chart["series"][0]["data"]["quality"] in {"REALTIME", "DELAYED", "EOD"}
-    assert chart["series"][0]["data"]["issueId"] == 360148977
-
-
-@pytest.mark.quotecast
-@pytest.mark.network
-def test_format_chart(stock_request, user_token):
-    pytest.importorskip("polars")
-    from degiro_connector.quotecast.tools.series_formatter import SeriesFormatter
-
-    chart_request = stock_request.model_copy(
-        update={"series": ["price:issueid:360148977"]},
-    )
-
-    with ChartFetcher(user_token=user_token) as fetcher:
-        chart = fetcher.get_chart(
-            chart_request=chart_request,
-            raw=False,
-        )
+    }
 
     series = chart.series[0]
-    df = SeriesFormatter.format(series=series)
-
-    assert df.columns == ["timestamp", "price"]
-    assert df["price"].to_list() == [row[1] for row in series.data]
+    assert isinstance(series, ObjectSeries)
+    missing_keys = required_keys - set(series.data)
+    assert not missing_keys
+    assert chart.resolution == stock_request.resolution.value
+    assert series.data["quality"] in {"REALTIME", "DELAYED", "EOD"}
+    assert series.data["issueId"] == 360148977
 
 
 @pytest.mark.quotecast
 @pytest.mark.network
-def test_quotecast(session, user_token):
-    pl = pytest.importorskip("polars")
-    from degiro_connector.quotecast.models.metric import MetricType
-    from degiro_connector.quotecast.tools.ticker_to_df import TickerToDF
-
-    ticker_to_df = TickerToDF()
-    ticker_request = TickerRequest(
-        request_type="subscription",
-        request_map={
-            "360015751": [
-                MetricType.LastDate,
-                MetricType.LastTime,
-                MetricType.LastPrice,
-                MetricType.LastVolume,
-            ],
-            "AAPL.BATS,E": [
-                MetricType.LastDate,
-                MetricType.LastTime,
-                MetricType.LastPrice,
-                MetricType.LastVolume,
-            ],
-        },
+def test_timeseries_chart(user_token: int) -> None:
+    chart_request = ChartRequest(
+        series=[
+            SeriesSpec.price("360148977"),
+            SeriesSpec.ohlc("360148977"),
+            SeriesSpec.volume("360148977"),
+        ],
+        period=Interval.P1D,
+        resolution=Interval.PT1H,
+        culture="fr-FR",
+        tz="Europe/Paris",
     )
 
-    session_id = TickerFetcher.get_session_id(
-        user_token=user_token,
-        session=session,
-    )
-    TickerFetcher.subscribe(
-        ticker_request=ticker_request,
-        session_id=session_id,
-        session=session,
-    )
-    ticker = TickerFetcher.fetch_ticker(session_id=session_id, session=session)
-    df = ticker_to_df.parse(ticker=ticker)
+    with QuotecastClient(user_token=user_token) as client:
+        chart = client.charts.get(chart_request)
 
-    assert isinstance(df, pl.DataFrame)
-    assert "product_id" in df.columns
+    price_series, ohlc_series, volume_series = chart.series
+    assert isinstance(price_series, PriceSeries)
+    assert isinstance(ohlc_series, OhlcSeries)
+    assert isinstance(volume_series, VolumeSeries)
+    assert all(
+        p.timestamp is not None for p in price_series.points if p.price is not None
+    )
+    assert all(b.timestamp is not None for b in ohlc_series.bars)
+    assert all(
+        p.timestamp is not None for p in volume_series.points if p.volume is not None
+    )
+
+
+@pytest.mark.quotecast
+@pytest.mark.network
+def test_quotecast(user_token: int) -> None:
+    snapshot = QuoteSnapshot()
+    with QuotecastClient(user_token=user_token) as client:
+        with client.open_stream() as stream:
+            stream.subscribe(
+                {
+                    "360015751": [
+                        MetricType.LastDate,
+                        MetricType.LastTime,
+                        MetricType.LastPrice,
+                        MetricType.LastVolume,
+                    ],
+                    "AAPL.BATS,E": [
+                        MetricType.LastDate,
+                        MetricType.LastTime,
+                        MetricType.LastPrice,
+                        MetricType.LastVolume,
+                    ],
+                }
+            )
+            batch = stream.poll()
+            snapshot = snapshot.apply(batch)
+
+    rows = snapshot.to_rows()
+    assert rows
+    assert "vwd_id" in rows[0]

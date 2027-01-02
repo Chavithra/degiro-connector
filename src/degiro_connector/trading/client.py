@@ -21,6 +21,7 @@ from degiro_connector.trading.services.securities_lending import (
 )
 from degiro_connector.trading.transport import (
     GuardedTransport,
+    SessionTransport,
     TradingTransport,
     Transport,
     build_http_session,
@@ -64,10 +65,10 @@ class TradingClient:
         http_session: requests.Session | None = None,
         request_timeout: float = 30.0,
         allowed_operations: Collection[Operation] | None = None,
-        _transport: Transport | None = None,
+        _transport: SessionTransport | None = None,
         _owns_http_session: bool | None = None,
     ) -> None:
-        base_transport: Transport = (
+        self._session_transport: SessionTransport = (
             _transport
             if _transport is not None
             else TradingTransport(
@@ -78,9 +79,9 @@ class TradingClient:
             )
         )
         self.transport: Transport = (
-            GuardedTransport(base_transport, allowed_operations)
+            GuardedTransport(self._session_transport, allowed_operations)
             if allowed_operations is not None
-            else base_transport
+            else self._session_transport
         )
         self.account = AccountService(self.transport)
         self.portfolio = PortfolioService(self.transport)
@@ -124,6 +125,11 @@ class TradingClient:
             if owns_http_session:
                 active_http_session.close()
             raise
+
+    @property
+    def trading_session(self) -> TradingSession:
+        """The session in use, e.g. to cache it or pass it to ``logout()``."""
+        return self._session_transport.trading_session
 
     def __enter__(self: _ClientT) -> _ClientT:
         return self

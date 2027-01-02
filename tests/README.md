@@ -1,6 +1,11 @@
 # Degiro Connector: Tests
 
-Guide to running offline unit tests, live network tests, `.env` credential loading, and coverage for `degiro-connector`.
+This guide explains how to run the `degiro-connector` tests.
+
+**Scope**
+
+- **Covers:** offline and live network tests, `.env` credentials, coverage, static checks, and shared fixtures.
+- **Does not cover:** the design of the packages under test (see the [Trading developer guide](../src/degiro_connector/trading/README.md#2-developer-guide)).
 
 ## Table of Contents
 
@@ -10,12 +15,12 @@ Guide to running offline unit tests, live network tests, `.env` credential loadi
   - [3.1. Offline Unit Tests (No Network)](#31-offline-unit-tests-no-network)
   - [3.2. Live Network Tests](#32-live-network-tests)
   - [3.3. Targeted Runs](#33-targeted-runs)
-- [4. Coverage](#4-coverage)
+- [4. Coverage & Static Checks](#4-coverage--static-checks)
 - [5. Layout](#5-layout)
 
 ## 1. Requirements
 
-Install the development and optional extras (`pytest`, `pytest-mock`, CLI, and Quotecast dependencies):
+Running the tests requires the development and CLI extras (`pytest`, `pytest-mock`, and CLI dependencies):
 
 ```bash
 pip install -e ".[all,dev]"
@@ -23,11 +28,13 @@ pip install -e ".[all,dev]"
 
 ## 2. Loading Credentials from `.env` (Network Tests)
 
-Offline unit tests require no credentials or network access.
+This section explains how to give the live network tests access to your DEGIRO account.
 
-CLI tests also automatically scrub host `DEGIRO_*` environment variables via [conftest.py](degiro_connector/cli/conftest.py).
+Each kind of test treats credentials differently:
 
-Live `@pytest.mark.network` tests read credentials from environment variables (or `pytest` CLI options).
+- **Offline unit tests:** require no credentials or network access.
+- **CLI tests:** also scrub host `DEGIRO_*` environment variables, via [conftest.py](degiro_connector/cli/conftest.py).
+- **Live `@pytest.mark.network` tests:** read credentials from environment variables (or `pytest` CLI options).
 
 Copy `.env.example` to `.env` (gitignored) at the repository root and load it before running `pytest`:
 
@@ -61,9 +68,13 @@ CLI flags take precedence over environment variables, and tests are skipped auto
 
 To reduce the risk of DEGIRO rate limits or CAPTCHA blocks during live runs, [conftest.py](degiro_connector/conftest.py) applies three built-in safeguards:
 
-- **Random jitter between network calls:** An autouse guard sleeps a random delay (`2.0`–`4.0` seconds by default) before each subsequent `@pytest.mark.network` test.
+- **Random jitter between network calls:** An autouse guard sleeps before each subsequent `@pytest.mark.network` test.
 
-  Configure bounds via `[--network-min-delay-seconds, --network-max-delay-seconds]`; live CLI tests also apply the same delay between consecutive CLI calls within a test.
+  The delay is random, `2.0`–`4.0` seconds by default.
+
+  Configure bounds via `[--network-min-delay-seconds, --network-max-delay-seconds]`.
+
+  Live CLI tests also apply the same delay between consecutive CLI calls within a test.
 
   Offline tests never sleep; pass `--network-min-delay-seconds=0 --network-max-delay-seconds=0` to disable jitter.
 - **Session-scoped login:** `trading_session` and the read-only `trading_client` fixture reuse `--session-id` / `DEGIRO_SESSION_ID` when provided.
@@ -75,11 +86,16 @@ To reduce the risk of DEGIRO rate limits or CAPTCHA blocks during live runs, [co
 
 ## 3. Running Different Kinds of Tests
 
-Markers are configured with `--strict-markers` in `pytest.ini` (`trading`, `quotecast`, `cli`, `network`).
+This section shows how to select which tests to run, using these `pytest` markers:
+
+- `network`: tests that call DEGIRO.
+- `trading`, `quotecast`, `cli`: tests for that part of the package.
+
+Markers are declared in `pytest.ini`, and `--strict-markers` rejects unknown ones.
 
 ### 3.1. Offline Unit Tests (No Network)
 
-Run the offline unit test suite without credentials or network access using the commands below:
+Offline tests need no credentials, and are the ones CI runs:
 
 ```bash
 # All offline unit tests (recommended default; matches CI)
@@ -95,13 +111,16 @@ pytest tests/degiro_connector/cli -m "not network"
 # Quotecast unit tests only
 pytest -m "quotecast and not network"
 
+# Quotecast CLI unit tests only
+pytest -m "cli and quotecast and not network"
+
 # All tests marked `trading` (Trading core + offline CLI)
 pytest -m "trading and not network"
 ```
 
 ### 3.2. Live Network Tests
 
-Run the live read-only smoke suites against DEGIRO endpoints after loading credentials from `.env`:
+Live tests call DEGIRO with your account, so load your credentials first:
 
 ```bash
 # All live network tests (with .env loaded; default 2.0–4.0s random delay)
@@ -120,19 +139,23 @@ pytest -m "cli and network"
 # Quotecast network tests only
 pytest -m "quotecast and network"
 
+# Quotecast CLI network tests only
+pytest -m "cli and quotecast and network"
+
 # Or pass a single non-secret option directly
 pytest -m "quotecast and network" --user-token=<your-user-token>
 ```
 
-Live network suites live in three files:
+Live network suites live in four files:
 
 - [test_trading_network.py](degiro_connector/trading/test_trading_network.py) — strictly read-only via `trading_client`.
 - [test_cli_network.py](degiro_connector/cli/test_cli_network.py) — strictly read-only via `--allowlist read-only`.
 - [test_quotecast_network.py](degiro_connector/quotecast/test_quotecast_network.py) — live Quotecast chart and streaming checks.
+- [test_cli_quotecast_network.py](degiro_connector/cli/test_cli_quotecast_network.py) — live Quotecast CLI chart, quote, and stream smoke checks.
 
 ### 3.3. Targeted Runs
 
-Run a single test module or filter tests by name expression when iterating locally:
+While working on a change, you can run a single file or filter tests by name:
 
 ```bash
 # Single test file
@@ -142,22 +165,32 @@ pytest tests/degiro_connector/trading/test_auth.py
 pytest -m "not network" -k "test_login"
 ```
 
-## 4. Coverage
+## 4. Coverage & Static Checks
 
-Measure offline code coverage across the package with `coverage`:
+This section shows how to measure test coverage, and run the same static checks as CI:
 
 ```bash
 coverage run --source=degiro_connector -m pytest -m "not network"
 coverage report -m
+
+# Static checks (matching CI)
+flake8 src tests examples --ignore=E203,E704,W503 --count --show-source --statistics --max-line-length=89
+black --check src tests examples
+mypy src tests examples
 ```
 
 ## 5. Layout
 
-Tests mirror the package layout under `tests/degiro_connector/`:
+This section describes the shared test files; the others mirror the package layout under `tests/degiro_connector/`:
 
-- `tests/degiro_connector/conftest.py` — shared CLI options and `user_token` / `credentials` fixtures.
-- `tests/degiro_connector/trading/` — auth, transport, guardrails, `TradingClient`, `ManagedTradingClient`, domain services, and read-only live Trading network tests.
-- `tests/degiro_connector/cli/` — CLI auth/config, command reflection/discovery, execution, tabular/CSV rendering, and read-only live CLI network tests.
-
-  Includes autouse env/config isolation and block-guard propagation in `cli/conftest.py`.
-- `tests/degiro_connector/quotecast/` — `ChartFetcher`, `SeriesFormatter`, `TickerFetcher`, ticker parsing, and live Quotecast network tests.
+- `tests/degiro_connector/conftest.py` — shared CLI options and fixtures:
+  - `user_token` / `credentials` — read from CLI options or `DEGIRO_*` variables; the test is skipped when they are missing.
+  - `trading_session` / `trading_client` — one login per run and a `READ_ONLY` client built on it.
+  - `sleep_network_delay` — call it between two consecutive requests of one live test.
+  - Autouse guard (offline): tests without `@pytest.mark.network` fail if they reach the network.
+  - Autouse guard (live): network tests are spaced, and skipped once DEGIRO blocks us.
+- `tests/degiro_connector/test_network_guard.py` — offline tests of these fixtures and guards, run in a nested `pytest`.
+- `tests/degiro_connector/test_response_encoding.py` — decoding of response bodies, shared by all transports.
+- `tests/degiro_connector/test_secret_hygiene.py` — secrets never appear in errors, tracebacks or `repr()`.
+- `tests/degiro_connector/trading/test_request_contracts.py` — the exact request of every `Operation`; fails when a new one has no entry.
+- `tests/degiro_connector/cli/conftest.py` — autouse env/config isolation and block-guard propagation.

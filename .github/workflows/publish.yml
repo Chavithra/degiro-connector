@@ -1,5 +1,8 @@
 name: Upload Python Package
 
+permissions:
+  contents: read
+
 on:
   push:
     tags:
@@ -7,9 +10,19 @@ on:
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      confirm_upload:
+        description: Confirm publishing to PyPI
+        type: boolean
+        default: false
+        required: true
 
 jobs:
+  check:
+    uses: ./.github/workflows/linting.yml
+
   deploy:
+    needs: check
     runs-on: ubuntu-latest
 
     steps:
@@ -21,6 +34,20 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Verify tag matches package version
+        if: github.event_name == 'push'
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          if tag != version:
+              raise SystemExit(f"Tag {tag!r} does not match pyproject.toml version {version!r}")
+          print(f"Verified tag matches version {version}")
+          PY
+
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip build twine
@@ -29,10 +56,14 @@ jobs:
         run: |
           python -m build
 
+      - name: Check distributions
+        run: |
+          twine check dist/*
+
       - name: Publish to PyPI
+        if: github.event_name == 'push' || inputs.confirm_upload == true
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
         run: |
-          twine check dist/*
           twine upload dist/*

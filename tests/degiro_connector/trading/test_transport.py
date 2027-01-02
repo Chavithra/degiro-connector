@@ -1,3 +1,4 @@
+import traceback
 from unittest.mock import Mock
 
 import pytest
@@ -225,6 +226,14 @@ def test_transport_response_text_json_and_errors():
     )
     assert latin_res.json() == {"name": "café"}
 
+    from pydantic import BaseModel, TypeAdapter
+
+    class _Item(BaseModel):
+        name: str
+
+    assert latin_res.parse_model(_Item) == _Item(name="café")
+    assert latin_res.parse_adapter(TypeAdapter(_Item)) == _Item(name="café")
+
     session.request.return_value = _make_response(
         content=b'{"name": "\xff"}',
         encoding="utf-8",
@@ -298,7 +307,7 @@ def test_http_error_and_transport_error():
 def test_session_id_redacted_in_http_and_transport_errors():
     session = Mock(spec=requests.Session)
     session.headers = {}
-    sid = "SID/SECRET+TOKEN"
+    sid = "SID_SECRET+TOKEN"
     transport = TradingTransport(
         TradingSession(session_id=sid, int_account=42),
         http_session=session,
@@ -318,7 +327,7 @@ def test_session_id_redacted_in_http_and_transport_errors():
 
     session.request.side_effect = requests.ConnectionError(
         f"Failed for https://example.test/v5/order;jsessionid={sid}"
-        "?sessionId=SID%2FSECRET%2BTOKEN"
+        "?sessionId=SID_SECRET%2BTOKEN"
     )
     with pytest.raises(DeGiroTransportError) as net_exc:
         transport.request(
@@ -327,7 +336,7 @@ def test_session_id_redacted_in_http_and_transport_errors():
             auth=AuthMode.JSESSIONID_PATH,
         )
     assert sid not in str(net_exc.value)
-    assert "SID%2FSECRET%2BTOKEN" not in str(net_exc.value)
+    assert "SID_SECRET%2BTOKEN" not in str(net_exc.value)
     assert "[REDACTED]" in str(net_exc.value)
 
 
@@ -390,3 +399,170 @@ def test_close_ownership_semantics(mocker):
     t_owned = TradingTransport(TradingSession(session_id="SID", int_account=1))
     t_owned.close()
     owned.close.assert_called_once_with()
+
+
+def test_session_id_absent_from_traceback_and_cause():
+    sid = "SID_SECRET+TOKEN"
+    session = Mock(spec=requests.Session)
+    session.headers = {}
+    session.request.side_effect = requests.ReadTimeout(f"/x;jsessionid={sid}")
+    transport = TradingTransport(
+        TradingSession(session_id=sid, int_account=42),
+        http_session=session,
+    )
+
+    with pytest.raises(DeGiroTransportError) as exc_info:
+        transport.request("GET", "https://example.test/x")
+
+    error = exc_info.value
+    assert isinstance(error.cause, requests.Timeout)
+    assert sid not in str(error.cause)
+    assert sid not in "".join(traceback.format_exception(error))
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST", "PUT", "DELETE"])
+def test_redirect_is_an_error_not_a_success(method):
+    session = Mock(spec=requests.Session)
+    session.headers = {}
+    session.request.return_value = _make_response(status_code=302, content=b"")
+    transport = TradingTransport(
+        TradingSession(session_id="SID", int_account=42),
+        http_session=session,
+    )
+
+    with pytest.raises(DeGiroHTTPError) as exc_info:
+        transport.request(method, "https://example.test/order")
+
+    assert exc_info.value.status_code == 302
+    assert session.request.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("segment", [".", "..", " . ", " .. "])
+def test_quote_path_segment_rejects_dot_segments(segment):
+    from degiro_connector.core.http import quote_path_segment
+
+    with pytest.raises(ValueError, match="segment"):
+        quote_path_segment(segment)
+
+
+@pytest.mark.parametrize("bad_sid", ["a?b", "a#b", "a/b", "a&b"])
+def test_trading_session_rejects_url_delimiters(bad_sid):
+    with pytest.raises(ValueError, match="session_id"):
+        TradingSession(session_id=bad_sid, int_account=1)
+
+
+def test_redact_secret_and_error_bodies_scrub_session_id():
+    from degiro_connector.core.http import redact_secret
+
+    assert redact_secret("q=a+b&x=a%20b", "a b") == "q=[REDACTED]&x=[REDACTED]"
+
+    session = Mock(spec=requests.Session)
+    session.headers = {}
+    sid = "SID_ECHO_99"
+    session.request.return_value = _make_response(
+        status_code=500, content=f"err {sid}".encode()
+    )
+    transport = TradingTransport(
+        TradingSession(session_id=sid, int_account=1),
+        http_session=session,
+    )
+    with pytest.raises(DeGiroHTTPError) as http_exc:
+        transport.request("GET", "https://example.test/x", auth=AuthMode.COOKIE)
+    assert sid not in http_exc.value.response_text
+    assert "[REDACTED]" in http_exc.value.response_text
+
+    session.request.return_value = _make_response(
+        status_code=401, content=f"exp {sid}".encode()
+    )
+    with pytest.raises(SessionExpiredError) as exp_exc:
+        transport.request("GET", "https://example.test/x", auth=AuthMode.COOKIE)
+    assert sid not in exp_exc.value.response_text
+    assert "[REDACTED]" in exp_exc.value.response_text
+
+
+def test_transport_cookie_domain_tld_redirects_and_parse_dict_guard():
+    from datetime import datetime, timedelta, timezone
+
+    from degiro_connector.trading.transport import (
+        TransportResponse,
+        is_degiro_cookie_domain,
+    )
+
+    assert is_degiro_cookie_domain(".nl") is False
+    assert is_degiro_cookie_domain("nl") is False
+    assert is_degiro_cookie_domain("") is False
+    assert is_degiro_cookie_domain(None) is False
+    assert is_degiro_cookie_domain("trader.degiro.nl") is True
+    assert is_degiro_cookie_domain(".degiro.nl") is True
+
+    session = Mock(spec=requests.Session)
+    session.headers = {}
+    session.request.return_value = _make_response(status_code=200, content=b"{}")
+    transport = TradingTransport(
+        TradingSession(session_id="SID-1", int_account=1),
+        http_session=session,
+    )
+    for method in ("GET", "HEAD", "POST", "PUT", "DELETE"):
+        transport.request(method, "https://example.test/x", auth=AuthMode.COOKIE)
+        assert session.request.call_args.kwargs["allow_redirects"] is False
+
+    for raw_json in (b"[]", b'"hi"'):
+        resp = TransportResponse(
+            content=raw_json,
+            headers={},
+            status_code=200,
+            response_datetime=datetime.now(timezone.utc),
+            request_duration=timedelta(0),
+        )
+        with pytest.raises(DeGiroValidationError):
+            resp.parse_dict()
+
+
+def _degiro_cookie_response(http_session, status_code=200):
+    def request(**kwargs):
+        http_session.cookies.set("JSESSIONID", "SERVER-SID", domain="trader.degiro.nl")
+        http_session.cookies.set("locale", "en", domain="trader.degiro.nl")
+        return _make_response(status_code=status_code)
+
+    return request
+
+
+@pytest.mark.parametrize("status_code", [200, 401, 302])
+def test_response_jsessionid_cookie_does_not_reach_later_requests(mocker, status_code):
+    http_session = requests.Session()
+    mocker.patch.object(
+        http_session, "request", _degiro_cookie_response(http_session, status_code)
+    )
+    transport = TradingTransport(
+        TradingSession(session_id="SID", int_account=1), http_session=http_session
+    )
+    try:
+        transport.request("GET", "https://trader.degiro.nl/x")
+    except (DeGiroHTTPError, SessionExpiredError):
+        assert status_code != 200
+    assert [cookie.name for cookie in http_session.cookies] == ["locale"]
+
+
+def test_bool_query_params_are_lowercase_and_json_bodies_untouched():
+    http_session = Mock(spec=requests.Session, headers={})
+    http_session.request.return_value = _make_response()
+    transport = TradingTransport(
+        TradingSession(session_id="SID", int_account=1), http_session=http_session
+    )
+    params = {"popularOnly": True, "requireTotal": False, "limit": 1}
+    transport.request(
+        "POST",
+        "https://example.test/x",
+        auth=AuthMode.COOKIE,
+        params=params,
+        json_body={"flag": True},
+    )
+    kwargs = http_session.request.call_args.kwargs
+    assert kwargs["params"] == {
+        "popularOnly": "true",
+        "requireTotal": "false",
+        "limit": 1,
+    }
+    assert kwargs["json"] == {"flag": True}
+    assert params["popularOnly"] is True

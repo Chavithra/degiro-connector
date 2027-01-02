@@ -13,7 +13,7 @@ def main() -> None:
     credentials = Credentials(
         username=os.environ["DEGIRO_USERNAME"],
         password=os.environ["DEGIRO_PASSWORD"],
-        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET"),
+        totp_secret_key=os.environ.get("DEGIRO_TOTP_SECRET") or None,
     )
     # Use READ_ONLY | WORKSPACE_WRITE_OPERATIONS to enable the CRUD block below.
     _ = WORKSPACE_WRITE_OPERATIONS

@@ -45,6 +45,7 @@ def run_cli_live(
         call_count += 1
 
         prefix = [
+            "trading",
             "--allowlist",
             "read-only",
             "--no-auto-login",
@@ -76,6 +77,7 @@ def test_company_logo(
     logo_path = tmp_path / "apple_logo.png"
     rc = main(
         [
+            "trading",
             "--out",
             str(logo_path),
             "company",

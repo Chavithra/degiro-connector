@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from enum import Enum
 
 
@@ -124,6 +125,19 @@ WORKSPACE_WRITE_OPERATIONS: frozenset[Operation] = frozenset(
         Operation.NOTES_DELETE,
     }
 )
+
+
+def freeze_operations(operations: Collection[Operation]) -> frozenset[Operation]:
+    """Copy *operations*, refusing a bare ``Operation`` (itself a ``str``) or names."""
+    if isinstance(operations, (str, bytes)) or not all(
+        isinstance(operation, Operation) for operation in operations
+    ):
+        raise TypeError(
+            "Expected a collection of Operation members, e.g. "
+            "[Operation.ACCOUNT_GET_INFO]."
+        )
+    return frozenset(operations)
+
 
 READ_ONLY: frozenset[Operation] = READ_OPERATIONS
 ALL_OPERATIONS: frozenset[Operation] = frozenset(Operation)

@@ -2,7 +2,12 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from degiro_connector.core.models.base import DeGiroModel
+from degiro_connector.core.models.base import (
+    DeGiroModel,
+    DeGiroRequest,
+    ListOrNull,
+    PositiveInt,
+)
 
 
 class NoteItem(DeGiroModel):
@@ -13,12 +18,12 @@ class NoteItem(DeGiroModel):
     stamp_modified: datetime | None = Field(default=None)
 
 
-class NoteBatch(BaseModel):
-    data: list[NoteItem] = Field(default_factory=list)
+class NoteBatch(DeGiroModel):
+    data: ListOrNull[NoteItem] = Field(default_factory=list)
 
 
-class NoteAddRequest(DeGiroModel):
-    product_id: int
+class NoteAddRequest(DeGiroRequest):
+    product_id: PositiveInt
     text: str
 
 
@@ -26,8 +31,8 @@ class NoteAddResponse(BaseModel):
     data: NoteItem
 
 
-class NoteEditRequest(DeGiroModel):
-    note_id: int
+class NoteEditRequest(DeGiroRequest):
+    note_id: PositiveInt
     text: str
 
 

@@ -1,21 +1,38 @@
 # Trading Package
 
-Library user reference and internal developer guide for `degiro_connector.trading`.
+This is the reference for the `degiro_connector.trading` package.
+
+**Scope**
+
+- **Covers:** logging in, errors, allowlists, and every service, plus a guide for contributors.
+- **Does not cover:** charts and live quotes (see [Quotecast](../quotecast/README.md)), or the command line (see [CLI](../cli/README.md)).
 
 ## Table of Contents
 
 - [1. Library User Reference](#1-library-user-reference)
-  - [1.1. Service Method Reference](#11-service-method-reference)
-    - [`client.account` (`AccountService`)](#clientaccount-accountservice)
-    - [`client.portfolio` (`PortfolioService`)](#clientportfolio-portfolioservice)
-    - [`client.orders` (`OrdersService`)](#clientorders-ordersservice)
-    - [`client.products` (`ProductsService`)](#clientproducts-productsservice)
-    - [`client.company` (`CompanyService` & Public Logo Helpers)](#clientcompany-companyservice--public-logo-helpers)
-    - [`client.news` (`NewsService`)](#clientnews-newsservice)
-    - [`client.favorites` (`FavoritesService`)](#clientfavorites-favoritesservice)
-    - [`client.notes` (`NotesService`)](#clientnotes-notesservice)
-    - [`client.securities_lending` (`SecuritiesLendingService`)](#clientsecurities_lending-securitieslendingservice)
-  - [1.2. Raw HTTP Escape Hatch (`client.transport.request`)](#12-raw-http-escape-hatch-clienttransportrequest)
+  - [1.1. Client Lifecycle & Credentials](#11-client-lifecycle--credentials)
+    - [1.1.1. `Credentials` Rules](#111-credentials-rules)
+    - [1.1.2. Choosing a Client Pattern](#112-choosing-a-client-pattern)
+  - [1.2. Authentication & Managed Client](#12-authentication--managed-client)
+    - [1.2.1. `authenticate()`](#121-authenticate)
+    - [1.2.2. Multi-Step 2FA & In-App Approval](#122-multi-step-2fa--in-app-approval)
+    - [1.2.3. `remember_device()`](#123-remember_device)
+    - [1.2.4. `logout()`](#124-logout)
+    - [1.2.5. `ManagedTradingClient`](#125-managedtradingclient)
+  - [1.3. Safety & Error Handling](#13-safety--error-handling)
+    - [1.3.1. Exception Hierarchy](#131-exception-hierarchy)
+    - [1.3.2. Operation Allowlists](#132-operation-allowlists)
+  - [1.4. Service Method Reference](#14-service-method-reference)
+    - [1.4.1. `client.account` (`AccountService`)](#141-clientaccount-accountservice)
+    - [1.4.2. `client.portfolio` (`PortfolioService`)](#142-clientportfolio-portfolioservice)
+    - [1.4.3. `client.orders` (`OrdersService`)](#143-clientorders-ordersservice)
+    - [1.4.4. `client.products` (`ProductsService`)](#144-clientproducts-productsservice)
+    - [1.4.5. `client.company` (`CompanyService` & Public Logo Helpers)](#145-clientcompany-companyservice--public-logo-helpers)
+    - [1.4.6. `client.news` (`NewsService`)](#146-clientnews-newsservice)
+    - [1.4.7. `client.favorites` (`FavoritesService`)](#147-clientfavorites-favoritesservice)
+    - [1.4.8. `client.notes` (`NotesService`)](#148-clientnotes-notesservice)
+    - [1.4.9. `client.securities_lending` (`SecuritiesLendingService`)](#149-clientsecurities_lending-securitieslendingservice)
+  - [1.5. Raw HTTP Escape Hatch (`client.transport.request`)](#15-raw-http-escape-hatch-clienttransportrequest)
 - [2. Developer Guide](#2-developer-guide)
   - [2.1. Module Layout](#21-module-layout)
   - [2.2. Transport & Guardrail Layering](#22-transport--guardrail-layering)
@@ -25,15 +42,321 @@ Library user reference and internal developer guide for `degiro_connector.tradin
 
 ## 1. Library User Reference
 
-This section documents every `TradingClient` domain service, its request/response models, and the raw HTTP transport escape hatch.
+This part explains how to use the library: logging in, handling errors, and calling each service.
 
-### 1.1. Service Method Reference
+### 1.1. Client Lifecycle & Credentials
 
-Each service attribute on `TradingClient` groups related DEGIRO endpoints, typed Pydantic models, and `Operation` guard identifiers.
+This section explains how to build your credentials, and how to create and close a `TradingClient`.
 
-#### `client.account` (`AccountService`)
+#### 1.1.1. `Credentials` Rules
 
-Access account configuration, client details, cash overviews, reports, upcoming payments, and incremental state snapshots:
+Build `Credentials` from environment variables or a secret manager (see this [example](../../../README.md#4-trading-python-api)), following these rules:
+
+- `password`, `totp_secret_key`, `one_time_password` and `in_app_token` are `SecretStr` fields.
+
+  Plain `str` inputs are wrapped automatically, including in `model_copy(update=...)`.
+
+  Read one back with `.get_secret_value()`.
+- Set at most **one** of `totp_secret_key`, `one_time_password`, or `in_app_token` (`ValueError` is raised if multiple are set).
+- `int_account` is optional; when omitted, `authenticate()` resolves it via `CLIENT_DETAILS` (`fetch_int_account=True` by default).
+
+#### 1.1.2. Choosing a Client Pattern
+
+This table helps you choose a pattern, based on how your script logs in and how long it runs:
+
+| Goal | Recommended Pattern |
+|:-|:-|
+| Most scripts (recommended default) | `with build_http_session() as s:`<br>`TradingClient.from_credentials(creds, http_session=s)` |
+| Self-managed quick script | `with TradingClient.from_credentials(creds) as client:`<br>(owns and closes its own `http_session`; discards `Credentials` after login) |
+| Resume a cached `TradingSession` | `TradingClient(trading_session=TradingSession(session_id=..., int_account=...))` |
+| Full control over 2FA, proxies, or custom headers | `authenticate(creds, http_session=s)`<br>→ `TradingClient(trading_session=..., http_session=s)` |
+| Long-running unattended scripts | `ManagedTradingClient`<br>(auto-reauthenticates once on `SessionExpiredError`) |
+
+```python
+from degiro_connector.trading import (
+    TradingClient,
+    TradingSession,
+    authenticate,
+    build_http_session,
+)
+
+# Resuming a cached TradingSession (frozen value object; session_id masked in repr)
+cached = TradingSession(session_id="cached-session-id", int_account=123456)
+client = TradingClient(trading_session=cached)
+
+# Explicit login + caller-managed http_session (TCP/TLS reuse, proxies, custom headers, tests)
+with build_http_session() as http_session:
+    trading_session = authenticate(credentials, http_session=http_session)
+    client = TradingClient(
+        trading_session=trading_session,
+        http_session=http_session,
+        request_timeout=30.0,
+    )
+    info = client.products.get_info([331868])
+```
+
+These points apply to every pattern:
+
+- **Cleanup:** Prefer `with build_http_session() as http_session:`.
+
+  It makes explicit that only the local HTTP connection pool is closed (never `logout()`).
+
+  When `TradingClient` owns the session, `client.close()` closes only that local pool and never closes a caller-supplied `http_session`.
+- **Headers & Timeouts:** Missing DEGIRO default headers are filled per request (case-insensitively) without mutating `http_session.headers`.
+
+  Every HTTP call defaults to `request_timeout=30.0` seconds.
+- **Thread safety:** `TradingClient` and `ManagedTradingClient` are **not thread-safe** (each owns a `requests.Session`).
+
+  Pass the immutable `TradingSession` (`client.trading_session`) to one client per thread.
+
+### 1.2. Authentication & Managed Client
+
+This section covers logging in, 2FA, remembered devices, logging out, and automatic re-login.
+
+The functions live in `degiro_connector.trading.auth`, and are re-exported from `degiro_connector.trading`.
+
+Keeping them outside `TradingClient` has two benefits:
+
+- `READ_ONLY` stays strictly read-only.
+- `ManagedTradingClient` never re-authenticates on logout.
+
+#### 1.2.1. `authenticate()`
+
+`authenticate()` logs in with `Credentials` (and an optional `RememberedDevice`), and returns an immutable `TradingSession`:
+
+```python
+authenticate(
+    credentials: Credentials,
+    *,
+    device: RememberedDevice | None = None,
+    http_session: requests.Session | None = None,
+    request_timeout: float = 30.0,
+    fetch_int_account: bool = True,
+) -> TradingSession
+```
+
+- Routes automatically to `/login`, `/login/totp` (`one_time_password` or `totp_secret_key`), or `/login/in-app` (`in_app_token`).
+- `fetch_int_account=True` (default) resolves `int_account` via `CLIENT_DETAILS` when `credentials.int_account is None`.
+
+  No extra request is made if `int_account` is already set; pass `fetch_int_account=False` to skip.
+
+#### 1.2.2. Multi-Step 2FA & In-App Approval
+
+Some logins need a second step: a one-time code, or an approval in the DEGIRO app.
+
+Catch `TwoFactorRequiredError` or `InAppApprovalRequiredError` to prompt the user and retry `authenticate()` on the same `http_session`:
+
+```python
+from functools import partial
+
+from degiro_connector.core.exceptions import (
+    InAppApprovalPendingError,
+    InAppApprovalRequiredError,
+    TwoFactorRequiredError,
+)
+from degiro_connector.trading import TradingClient, authenticate, build_http_session
+
+with build_http_session() as http_session:
+    login = partial(authenticate, http_session=http_session, request_timeout=30.0)
+    try:
+        trading_session = login(credentials)
+    except TwoFactorRequiredError:
+        code = input("6-digit OTP: ").strip()
+        trading_session = login(
+            credentials.model_copy(update={"one_time_password": code})
+        )
+    except InAppApprovalRequiredError as err:
+        input("Approve the login in the DEGIRO app, then press Enter...")
+        try:
+            trading_session = login(
+                credentials.model_copy(update={"in_app_token": err.in_app_token})
+            )
+        except InAppApprovalPendingError:
+            raise  # Login status 3 while polling /login/in-app
+
+    client = TradingClient(trading_session=trading_session, http_session=http_session)
+```
+
+#### 1.2.3. `remember_device()`
+
+`remember_device()` registers a trusted device, so that later logins skip in-app approval.
+
+DEGIRO's `/login/secure/remember-me` identifies the login strictly from cookies on the **`http_session` that just logged in**:
+
+```python
+from degiro_connector.trading import (
+    TradingClient,
+    authenticate,
+    build_http_session,
+    remember_device,
+)
+
+with build_http_session() as http_session:
+    trading_session = authenticate(credentials, http_session=http_session)
+    device = remember_device(http_session)  # RememberedDevice (~30-day TTL)
+
+# Subsequent logins skip in-app approval until tokens expire:
+with build_http_session() as http_session:
+    client = TradingClient.from_credentials(
+        credentials,
+        device=device,
+        http_session=http_session,
+    )
+    ...
+```
+
+> [!CAUTION]
+> Treat `RememberedDevice` (`user_tokens`, `device_cookies`, `device_id`) as a credential (~30-day TTL).
+>
+> It is equal in sensitivity to the account password.
+>
+> Fields are masked in `repr`.
+>
+> If DEGIRO returns no tokens, `DeGiroAuthError` is raised.
+
+#### 1.2.4. `logout()`
+
+`logout()` invalidates an active `TradingSession` on DEGIRO's servers:
+
+```python
+from degiro_connector.trading import logout
+
+logout(trading_session)  # PUT /trading/secure/logout -> True, or raises DeGiroError
+logout(client.trading_session)  # the current one, after any ManagedTradingClient refresh
+```
+
+Accepts optional `http_session` (left open if supplied) and `request_timeout`.
+
+#### 1.2.5. `ManagedTradingClient`
+
+`ManagedTradingClient` wraps `TradingClient`, and logs in again when the session expires:
+
+- **When it retries:** **at most once, only on `SessionExpiredError` (HTTP `401`)**.
+
+  Network, HTTP, validation, and `OperationNotAllowedError` errors are never retried.
+- **What it retries:** only `READ_OPERATIONS` by default (`retry_operations=READ_OPERATIONS`).
+
+  Non-idempotent financial mutations (`orders.confirm`, `orders.update`, `orders.delete`) are never blindly replayed unless explicitly opted in.
+- **Credentials:** `from_credentials()` requires repeatable ones (`totp_secret_key` or `RememberedDevice`).
+
+  It raises `ValueError` up front if single-use `one_time_password` or `in_app_token` is set.
+
+```python
+from degiro_connector.trading import (
+    ManagedTradingClient,
+    TradingSession,
+    build_http_session,
+)
+
+# Unattended TOTP bot (retries READ_OPERATIONS once on HTTP 401)
+with build_http_session() as http_session:
+    client = ManagedTradingClient.from_credentials(
+        credentials,
+        http_session=http_session,
+    )
+    snap = client.account.get_update([...])
+
+# Custom session + reauthenticate callback
+client = ManagedTradingClient(
+    trading_session=TradingSession(session_id="cached-session-id", int_account=123456),
+    reauthenticate=lambda: my_custom_login(),
+)
+```
+
+> [!WARNING]
+> **Opting writes into `retry_operations`:** Only add idempotent operations to `retry_operations`.
+>
+> Replaying `orders.confirm(...)` after an ambiguous failure can place duplicate orders.
+>
+> **Thread safety:** Do not share a single `ManagedTradingClient` across threads.
+>
+> Create one client per thread and coordinate shared `TradingSession` refresh with an outer `threading.Lock`.
+
+### 1.3. Safety & Error Handling
+
+This section explains which errors to expect, and how to block operations you do not want.
+
+Every call returns a typed value (never `None` on failure) or raises a `DeGiroError` subclass from `degiro_connector.core.exceptions`.
+
+#### 1.3.1. Exception Hierarchy
+
+All library errors derive from `DeGiroError`, so you can catch them together or one by one.
+
+These also derive from `DeGiroAuthError`:
+
+- `SessionExpiredError`, `CaptchaRequiredError`.
+- `TwoFactorRequiredError`, `InAppApprovalRequiredError`, `InAppApprovalPendingError`.
+
+Each exception has its own cause and attributes:
+
+| Exception | When raised | Key attributes |
+|:-|:-|:-|
+| `DeGiroError` | Base class for all library errors | — |
+| `DeGiroAuthError` | Login refused, missing `int_account`,<br>or `remember_device` returned no tokens | `status_code`,<br>`response_text`,<br>`error_details` |
+| `SessionExpiredError` | HTTP `401` or Quotecast session reset | `status_code`,<br>`response_text`,<br>`error_details` |
+| `TwoFactorRequiredError` | Login status `6` (OTP required) | `error_details` |
+| `InAppApprovalRequiredError` | Login status `12` (app approval required) | `in_app_token`,<br>`error_details` |
+| `InAppApprovalPendingError` | Login status `3` while polling `/login/in-app` | `error_details` |
+| `CaptchaRequiredError` | Login has `captcha_required=True` | `error_details` |
+| `MaintenanceError` | HTTP `405` on login (scheduled maintenance) | `error_details` |
+| `DeGiroHTTPError` | Other non-2xx HTTP responses | `status_code`,<br>`url`,<br>`response_text` |
+| `DeGiroValidationError` | Invalid JSON, bad payload shape,<br>Pydantic `ValidationError`, or non-image logo response | `raw_data`,<br>`cause` |
+| `DeGiroTransportError` | Timeout, DNS failure, connection reset<br>(`requests.RequestException`) | `cause` |
+| `OperationNotAllowedError` | Call blocked by `allowed_operations`<br>(incl. raw `operation=None`) | `operation`,<br>`url` |
+
+#### 1.3.2. Operation Allowlists
+
+An operation allowlist limits which DEGIRO calls a client can make:
+
+- **Why it exists:** DEGIRO has no read-only tokens, and mixes HTTP verbs/URLs across reads and writes.
+
+  For example, `products.get_info` is `POST`, while notes, favorites, and orders share base URLs.
+- **How it works:** passing `allowed_operations` wraps transport in `GuardedTransport`.
+
+  Disallowed calls (including raw `operation=None` calls) raise `OperationNotAllowedError` **before any HTTP request**.
+- **Where it lives:** the presets are in `degiro_connector.trading.operations`.
+
+  `Operation`, `READ_ONLY`, and `ALL_OPERATIONS` are re-exported from `degiro_connector.trading`.
+
+The presets split authenticated operations into disjoint groups:
+
+| Preset | Operations |
+|:-|:-|
+| `READ_OPERATIONS` (`READ_ONLY`) | All read operations<br>(incl. `Operation.PRODUCTS_GET_INFO`) |
+| `ORDER_CHECK_OPERATIONS` | `Operation.ORDERS_CHECK` |
+| `TRADE_OPERATIONS` | `Operation.ORDERS_CONFIRM`,<br>`Operation.ORDERS_UPDATE`,<br>`Operation.ORDERS_DELETE` |
+| `WORKSPACE_WRITE_OPERATIONS` | Favorites and notes mutations |
+| `ALL_OPERATIONS` | `frozenset(Operation)`<br>(the four groups above together) |
+
+```python
+from degiro_connector.trading import Operation, READ_ONLY, TradingClient
+from degiro_connector.trading.operations import ORDER_CHECK_OPERATIONS
+
+read_only = TradingClient(trading_session=session, allowed_operations=READ_ONLY)
+sim_client = TradingClient(
+    trading_session=session,
+    allowed_operations=READ_ONLY | ORDER_CHECK_OPERATIONS,
+)
+notes_client = TradingClient(
+    trading_session=session,
+    allowed_operations=READ_ONLY | {Operation.NOTES_CREATE, Operation.NOTES_EDIT},
+)
+```
+
+> [!WARNING]
+> `allowed_operations` is a **client-side safety guardrail** against bugs, misconfigured scripts, or AI agents — **not** a security boundary.
+>
+> Any code holding `trading_session.session_id` can still call DEGIRO directly.
+
+### 1.4. Service Method Reference
+
+This section lists every method of each service.
+
+The `Operation` column shows what an allowlist must include to permit the method.
+
+#### 1.4.1. `client.account` (`AccountService`)
+
+`client.account` reads account details, cash overviews, reports, and live portfolio state:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -75,9 +398,9 @@ if snap.portfolio is not None:
     )
 ```
 
-#### `client.portfolio` (`PortfolioService`)
+#### 1.4.2. `client.portfolio` (`PortfolioService`)
 
-Fetch historical portfolio value and return series alongside executed transaction records:
+`client.portfolio` reads historical portfolio value, returns, and transactions:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -89,9 +412,9 @@ Portfolio models live in `degiro_connector.trading.models.portfolio` (`Period`: 
 
 Transaction models live in `degiro_connector.trading.models.transaction`.
 
-#### `client.orders` (`OrdersService`)
+#### 1.4.3. `client.orders` (`OrdersService`)
 
-Validate, confirm, modify, and cancel orders, or query historical order activity:
+`client.orders` checks, places, changes, and cancels orders, and reads their history:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -121,14 +444,16 @@ order = LimitOrder(
     time_type=TimeType.GOOD_TILL_DAY,
 )
 check = client.orders.check(order)
-confirmed = client.orders.confirm(check.checked_order)
-client.orders.update(confirmed.order_id, order.model_copy(update={"price": 149.0}))
-client.orders.delete(confirmed.order_id)
+# WARNING: Uncommenting confirm/update/delete below executes REAL financial orders.
+# Use allowed_operations=READ_ONLY | ORDER_CHECK_OPERATIONS for dry-run checks.
+# confirmed = client.orders.confirm(check.checked_order)
+# client.orders.update(confirmed.order_id, order.model_copy(update={"price": 149.0}))
+# client.orders.delete(confirmed.order_id)
 ```
 
-#### `client.products` (`ProductsService`)
+#### 1.4.4. `client.products` (`ProductsService`)
 
-Search instruments by asset class, fetch product metadata and configuration, and look up derivative underlyings:
+`client.products` searches products by type, or looks them up by ID:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -144,9 +469,9 @@ Search instruments by asset class, fetch product metadata and configuration, and
 
 `ProductInfo` lives in `degiro_connector.trading.models.product`.
 
-#### `client.company` (`CompanyService` & Public Logo Helpers)
+#### 1.4.5. `client.company` (`CompanyService` & Public Logo Helpers)
 
-Retrieve authenticated company profiles, financial ratios, statements, and analyst estimates, or download public company logos:
+`client.company` reads company fundamentals by ISIN; separate helpers download logos without logging in:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -155,7 +480,7 @@ Retrieve authenticated company profiles, financial ratios, statements, and analy
 | `get_financial_statements` | `(product_isin: str) -> FinancialStatements` | `Operation.COMPANY_GET_FINANCIAL_STATEMENTS` |
 | `get_estimates_summaries` | `(product_isin: str) -> EstimatesSummaries` | `Operation.COMPANY_GET_ESTIMATES_SUMMARIES` |
 
-Models: `degiro_connector.trading.models.company` and `degiro_connector.trading.models.product`.
+Models: `degiro_connector.trading.models.company`, `degiro_connector.trading.models.company_logo`, and `degiro_connector.trading.models.product`.
 
 **Standalone public company logo helpers** are exported from `degiro_connector.trading`.
 
@@ -175,22 +500,22 @@ logo = get_company_logo("US0378331005")
 Path(f"apple-logo{logo.extension}").write_bytes(logo.content)
 ```
 
-#### `client.news` (`NewsService`)
+#### 1.4.6. `client.news` (`NewsService`)
 
-Query financial agendas, latest market news, company-specific articles, and top news previews:
+`client.news` reads the latest news, company news, and the economic calendar:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
 | `get_agenda` | `(request: AgendaRequest) -> Agenda` | `Operation.NEWS_GET_AGENDA` |
 | `get_latest` | `(request: LatestRequest) -> LatestNews` | `Operation.NEWS_GET_LATEST` |
 | `get_by_company` | `(request: NewsRequest) -> NewsBatch` | `Operation.NEWS_GET_BY_COMPANY` |
-| `get_top_preview` | `(request: PreviewRequest \| None = None, *, product_list: list[int] \| None = None) -> TopNewsPreview` | `Operation.NEWS_GET_TOP_PREVIEW` |
+| `get_top_preview` | `(request: PreviewRequest \| None = None, *,`<br>`  product_list: list[int] \| None = None) -> TopNewsPreview` | `Operation.NEWS_GET_TOP_PREVIEW` |
 
 Models: `degiro_connector.trading.models.agenda` and `degiro_connector.trading.models.news`.
 
-#### `client.favorites` (`FavoritesService`)
+#### 1.4.7. `client.favorites` (`FavoritesService`)
 
-Manage personal watchlists and add or remove products from them:
+`client.favorites` manages your watchlists and the products in them:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -204,9 +529,9 @@ Manage personal watchlists and add or remove products from them:
 
 Model: `degiro_connector.trading.models.favorite`.
 
-#### `client.notes` (`NotesService`)
+#### 1.4.8. `client.notes` (`NotesService`)
 
-Read, create, edit, and delete personal notes linked to individual products:
+`client.notes` manages your personal notes on a product:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -217,9 +542,9 @@ Read, create, edit, and delete personal notes linked to individual products:
 
 Model: `degiro_connector.trading.models.note`.
 
-#### `client.securities_lending` (`SecuritiesLendingService`)
+#### 1.4.9. `client.securities_lending` (`SecuritiesLendingService`)
 
-Inspect securities lending status, available report dates, and dated report snapshots:
+`client.securities_lending` reads your securities lending status and reports:
 
 | Method | Signature | `Operation` |
 |:-|:-|:-|
@@ -231,9 +556,9 @@ When `date` is omitted, `get_report_snapshot()` fetches the latest date via `get
 
 String dates must be valid `YYYY-MM-DD` values; models live in `degiro_connector.trading.models.securities_lending`.
 
-### 1.2. Raw HTTP Escape Hatch (`client.transport.request`)
+### 1.5. Raw HTTP Escape Hatch (`client.transport.request`)
 
-Call undocumented or custom DEGIRO endpoints directly through the client's authenticated transport layer:
+`client.transport.request` calls undocumented or custom DEGIRO endpoints, using the client's session:
 
 ```python
 from degiro_connector.trading import urls
@@ -248,6 +573,8 @@ res = client.transport.request(
 payload = res.json()
 ```
 
+The `auth` argument sets how the session is sent:
+
 | `AuthMode` | Wire injection | Requires `int_account` |
 |:-|:-|:-|
 | `AuthMode.QUERY` | `intAccount` + `sessionId` query params | Yes |
@@ -256,25 +583,26 @@ payload = res.json()
 | `AuthMode.QUERY_AND_COOKIE` | `intAccount` + `sessionId` params + `JSESSIONID` cookie | Yes |
 | `AuthMode.JSESSIONID_PATH` | `;jsessionid=<sid>` path suffix + `intAccount`/`sessionId` params | Yes |
 
-Templates containing `{int_account}` (`urls.ACCOUNT_INFO`, `urls.UPDATE`, `urls.UPCOMING_PAYMENTS`) are substituted automatically.
+URL templates containing `{int_account}` are filled in automatically:
 
-A missing `int_account` fails fast with `DeGiroAuthError`.
+- These are `urls.ACCOUNT_INFO`, `urls.UPDATE`, and `urls.UPCOMING_PAYMENTS`.
+- A missing `int_account` fails fast with `DeGiroAuthError`.
 
-`TransportResponse` fields: `content: bytes`, `headers: Mapping[str, str]` (lowercased), and `status_code: int`.
+The call returns a `TransportResponse`, which provides:
 
-Metadata fields: `response_datetime: datetime` (UTC), `request_duration: timedelta`, and `encoding: str`.
+- **Response:** `content: bytes`, `headers: Mapping[str, str]` (lowercased), and `status_code: int`.
+- **Metadata:** `response_datetime: datetime` (UTC), `request_duration: timedelta`, and `encoding: str`.
+- **Helpers:** `.text -> str` and `.json() -> Any`.
 
-Helper methods: `.text -> str` and `.json() -> Any` (returns `None` on empty body; wraps `JSONDecodeError` in `DeGiroValidationError`).
+  `.json()` returns `None` on an empty body, and wraps `JSONDecodeError` in `DeGiroValidationError`.
 
 ## 2. Developer Guide
 
-This guide explains the internal architecture and design invariants for contributors working on `degiro_connector.trading`.
-
-It also covers the workflow for adding endpoints and running the test suite.
+This part explains how the package is built, and how to extend it, for contributors.
 
 ### 2.1. Module Layout
 
-The `degiro_connector.trading` package separates public exports, transport guardrails, authentication, services, and models into focused modules:
+This table lists each module and what it is responsible for:
 
 | Module / Directory | Responsibility |
 |:-|:-|
@@ -300,17 +628,23 @@ Service method (passes Operation + AuthMode)
                     └─> requests.Session
 ```
 
-- Placing `GuardedTransport` on the outside ensures disallowed calls (and raw `operation=None` calls) raise `OperationNotAllowedError` before any retry or network I/O occurs.
+Each layer has a specific role:
+
+- `GuardedTransport` sits on the outside, so disallowed calls (and raw `operation=None` calls) raise `OperationNotAllowedError`.
+
+  This happens before any retry or network I/O occurs.
 - `RetryingTransport` defaults to `retry_operations=READ_OPERATIONS` and coordinates refreshes with a `threading.Lock`.
 
   This prevents blind replay of financial mutations (`orders.confirm`, `orders.update`, `orders.delete`) unless explicitly opted in.
-- `TradingTransport` clears `JSESSIONID` cookies for DEGIRO domains on initialization and session refresh so explicit `AuthMode` injection is always authoritative.
+- `TradingTransport` clears `JSESSIONID` cookies for DEGIRO domains on initialization and session refresh.
+
+  Explicit `AuthMode` injection is therefore always authoritative.
 
   It fills missing default headers without mutating caller-owned sessions, and redacts `session_id` from `DeGiroTransportError` messages.
 
 ### 2.3. Design Invariants
 
-Contributors must preserve the following architectural invariants when changing or extending the package:
+These rules must stay true when you change the package:
 
 - **Disjoint `Operation` partitions:** Every `Operation` member must belong to exactly one preset.
 
@@ -325,12 +659,16 @@ Contributors must preserve the following architectural invariants when changing 
   It never closes a caller-supplied `http_session` and never calls `logout()`.
 - **Fail-fast typing:** Services never return `None` on failure.
 
-  All HTTP, transport, auth, and Pydantic validation failures surface as typed `DeGiroError` subclasses via `TransportResponse.parse_model` / `parse_adapter` / `parse_dict`.
-- **Unattended login guard:** `ManagedTradingClient.from_credentials()` rejects single-use `one_time_password` and `in_app_token` credentials up front with `ValueError`.
+  All HTTP, transport, auth, and Pydantic validation failures surface as typed `DeGiroError` subclasses.
+
+  Responses are parsed via `TransportResponse.parse_model` / `parse_adapter` / `parse_dict`.
+- **Unattended login guard:** `ManagedTradingClient.from_credentials()` rejects single-use credentials up front with `ValueError`.
+
+  These are `one_time_password` and `in_app_token`.
 
 ### 2.4. Adding a New Endpoint or Service
 
-Follow these steps to wire a new DEGIRO endpoint or domain service into `TradingClient` and the CLI:
+These steps add a new DEGIRO endpoint or domain service to `TradingClient` and the CLI:
 
 1. **URL:** Add the endpoint constant or `{int_account}` template in [`urls.py`](urls.py).
 2. **Operation:** Add an `Operation` enum member in [`operations.py`](operations.py).
@@ -345,75 +683,14 @@ Follow these steps to wire a new DEGIRO endpoint or domain service into `Trading
 5. **CLI & exports:** Re-export new top-level public types in [`__init__.py`](__init__.py) if appropriate.
 
    The CLI reflects `TradingClient` services automatically (verified by `tests/degiro_connector/cli/test_cli_discovery.py`).
-6. **Tests & docs:** Add offline unit tests under `tests/degiro_connector/trading/` and update the [1.1. Service Method Reference](#11-service-method-reference) table above.
+6. **Tests & docs:** Add offline unit tests under `tests/degiro_connector/trading/` and update the [1.4. Service Method Reference](#14-service-method-reference) tables above.
 
 ### 2.5. Running Tests
 
-Install development and optional extras from the repository root:
+This command runs the offline tests of the package, which should pass before you open a pull request:
 
 ```bash
-pip install -e ".[all,dev]"
+pytest tests/degiro_connector/trading -m "not network"
 ```
 
-#### Offline Unit Tests & Quality Checks
-
-All tests under `tests/degiro_connector/trading/` run fully offline with mocked HTTP sessions and require no credentials:
-
-```bash
-# Trading core unit tests only (auth, transport, guardrails, clients, services)
-pytest tests/degiro_connector/trading
-
-# All tests marked `trading` (Trading core + CLI)
-pytest -m "trading and not network"
-
-# Single test module or keyword filter
-pytest tests/degiro_connector/trading/test_auth.py
-pytest tests/degiro_connector/trading -k "test_login"
-
-# Coverage for the trading package
-coverage run --source=degiro_connector.trading -m pytest tests/degiro_connector/trading
-coverage report -m
-
-# Static checks (matching CI)
-flake8 src tests examples --ignore=E203,E704,W503 --count --show-source --statistics --max-line-length=89
-mypy src
-```
-
-#### Credentials & Live Network Tests
-
-Tests requesting the shared `credentials` fixture (`tests/degiro_connector/conftest.py`) load credentials from environment variables or `pytest` CLI options.
-
-They skip automatically if `DEGIRO_USERNAME` or `DEGIRO_PASSWORD` is unset.
-
-Copy `.env.example` to `.env` (gitignored) at the repository root and load it before running network tests:
-
-```bash
-cp .env.example .env
-set -a && source .env && set +a
-pytest -m "trading and network"
-
-# Or with uv (no manual export needed):
-uv run --env-file .env pytest -m "trading and network"
-```
-
-Supported trading credential variables and CLI overrides (CLI flags take precedence over environment variables):
-
-| Environment Variable | Pytest CLI Option | Notes |
-|:-|:-|:-|
-| `DEGIRO_SESSION_ID` | `--session-id` | Optional; reuses an active session in `trading_session` / `trading_client`<br>without calling `/login` |
-| `DEGIRO_USERNAME` | `--username` | Required for `credentials` fixture |
-| `DEGIRO_PASSWORD` | `--password` | Required for `credentials` fixture |
-| `DEGIRO_INT_ACCOUNT` | `--int-account` | Optional; auto-fetched on login when omitted |
-| `DEGIRO_TOTP_SECRET` | `--totp-secret-key` | Optional; mutually exclusive with one-time password |
-| `DEGIRO_ONE_TIME_PASSWORD` | `--one-time-password` | Optional; single-use OTP code |
-| `DEGIRO_NETWORK_MIN_DELAY_SECONDS` | `--network-min-delay-seconds` | Minimum random delay in seconds between `@pytest.mark.network` tests<br>(default `2.0`) |
-| `DEGIRO_NETWORK_MAX_DELAY_SECONDS` | `--network-max-delay-seconds` | Maximum random delay in seconds between `@pytest.mark.network` tests<br>(default `4.0`) |
-
-> [!CAUTION]
-> Prefer `.env` over `--password` or `--totp-secret-key` CLI flags so secrets never appear in shell history or process listings.
-
-Live `@pytest.mark.network` runs automatically insert a random delay in `[--network-min-delay-seconds, --network-max-delay-seconds]` seconds between consecutive network tests.
-
-They share a single session-scoped login via `trading_session` and the read-only `trading_client` fixture.
-
-If DEGIRO responds with `CaptchaRequiredError`, `MaintenanceError`, or HTTP `429`, all remaining network tests are skipped.
+See the [Testing Guide](../../../tests/README.md) for live network tests, credentials, coverage, and static checks.

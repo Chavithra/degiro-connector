@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 import json
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -20,6 +21,7 @@ from degiro_connector.trading import (
     urls,
 )
 from degiro_connector.trading.models.account import (
+    AccountOverview,
     AccountSnapshot,
     Format,
     OverviewRequest,
@@ -34,9 +36,11 @@ from degiro_connector.trading.models.news import LatestRequest, NewsRequest
 from degiro_connector.trading.models.note import NoteAddRequest, NoteEditRequest
 from degiro_connector.trading.models.order import (
     Action,
+    History,
     HistoryRequest as OrdersHistoryRequest,
     LimitOrder,
     MarketOrder,
+    OrderType,
     StopLimitOrder,
     StopLossOrder,
     TimeType,
@@ -53,6 +57,7 @@ from degiro_connector.trading.models.product_search import (
     UnderlyingsRequest,
 )
 from degiro_connector.trading.models.transaction import (
+    TransactionsHistory,
     HistoryRequest as TransactionsHistoryRequest,
 )
 from degiro_connector.trading.transport import AuthMode, TransportResponse
@@ -916,25 +921,34 @@ def test_unit7_model_invariants_and_snapshot_null_last_updated():
 def test_managed_client_from_credentials_and_cleanup(mocker):
     creds = Credentials(username="alice", password="pw", int_account=7)
 
-    # 1. Happy path shares owned http_session across initial auth & retry reauth
+    # 1. Happy path uses an isolated ephemeral http_session for retry reauth
     owned_http = Mock(spec=requests.Session)
     owned_http.headers = {}
     owned_http.cookies = requests.cookies.RequestsCookieJar()
-    owned_http.post.side_effect = [
-        _http_resp(200, json.dumps({"sessionId": "SID-1"}).encode()),
-        _http_resp(200, json.dumps({"sessionId": "SID-2"}).encode()),
-    ]
+    owned_http.post.return_value = _http_resp(
+        200, json.dumps({"sessionId": "SID-1"}).encode()
+    )
     owned_http.request.side_effect = [
         _http_resp(401, b"expired"),
         _http_resp(200, b'{"data": {"ok": true}}'),
     ]
+    reauth_http = Mock(spec=requests.Session)
+    reauth_http.headers = {}
+    reauth_http.cookies = requests.cookies.RequestsCookieJar()
+    reauth_http.post.return_value = _http_resp(
+        200, json.dumps({"sessionId": "SID-2"}).encode()
+    )
+    reauth_http.__enter__ = Mock(return_value=reauth_http)
+    reauth_http.__exit__ = Mock(return_value=False)
     mocker.patch(
         "degiro_connector.trading.managed_client.build_http_session",
-        return_value=owned_http,
+        side_effect=[owned_http, reauth_http],
     )
     with ManagedTradingClient.from_credentials(creds) as client:
         assert client.account.get_config() == {"ok": True}
-    assert owned_http.post.call_count == 2
+    assert owned_http.post.call_count == 1
+    assert reauth_http.post.call_count == 1
+    reauth_http.__exit__.assert_called_once()
     assert (
         owned_http.request.call_args_list[0].kwargs["headers"]["cookie"]
         == "JSESSIONID=SID-1"
@@ -952,7 +966,7 @@ def test_managed_client_from_credentials_and_cleanup(mocker):
     failing_http.post.side_effect = requests.ConnectionError("down")
     mocker.patch(
         "degiro_connector.trading.managed_client.build_http_session",
-        return_value=failing_http,
+        side_effect=[failing_http],
     )
     with pytest.raises(DeGiroTransportError):
         ManagedTradingClient.from_credentials(creds)
@@ -981,6 +995,39 @@ def test_managed_client_from_credentials_and_cleanup(mocker):
                 http_session=untouched_http,
             )
         untouched_http.post.assert_not_called()
+
+
+def test_retry_uses_a_session_installed_while_the_request_was_in_flight():
+    from degiro_connector.trading.managed_client import RetryingTransport
+    from degiro_connector.trading.operations import Operation
+    from degiro_connector.trading.transport import TradingTransport
+
+    http = Mock(spec=requests.Session)
+    http.headers = {}
+    http.cookies = requests.cookies.RequestsCookieJar()
+    reauthenticate = Mock(side_effect=AssertionError("must not log in again"))
+    inner = TradingTransport(
+        TradingSession(session_id="S1", int_account=7), http_session=http
+    )
+    responses = iter(
+        [_http_resp(401, b"s1-expired"), _http_resp(200, b'{"data": {"ok": true}}')]
+    )
+
+    def _send(**_kwargs: Any) -> Any:
+        # Another thread refreshes the session before the first reply arrives.
+        inner.trading_session = TradingSession(session_id="S2", int_account=7)
+        return next(responses)
+
+    http.request.side_effect = _send
+    response = RetryingTransport(inner, reauthenticate=reauthenticate).request(
+        "GET",
+        "https://example.test/config",
+        operation=Operation.ACCOUNT_GET_CONFIG,
+        auth=AuthMode.COOKIE,
+    )
+    assert response.json() == {"data": {"ok": True}}
+    cookies = [c.kwargs["headers"]["cookie"] for c in http.request.call_args_list]
+    assert cookies == ["JSESSIONID=S1", "JSESSIONID=S2"]
 
 
 def test_unit4_domain_model_invariants():
@@ -1125,3 +1172,503 @@ def test_services_wrap_malformed_json_as_validation_error():
     for fn in calls:
         with pytest.raises(DeGiroValidationError):
             fn()
+
+
+def test_history_keeps_fractional_sizes_and_unknown_order_types():
+    def order(size: float, order_type_id: int, time_type_id: int) -> dict[str, Any]:
+        return {
+            "buysell": "B",
+            "created": "2026-01-02T10:00:00+01:00",
+            "last": "2026-01-02T10:00:00+01:00",
+            "active": False,
+            "price": 10.0,
+            "stopPrice": 0.0,
+            "productId": 1,
+            "size": size,
+            "currentTradedSize": size,
+            "totalTradedSize": size,
+            "orderTypeId": order_type_id,
+            "orderTimeTypeId": time_type_id,
+            "status": "CONFIRMED",
+            "type": "CREATE",
+        }
+
+    history = History.model_validate({"data": [order(2, 0, 1), order(0.5, 13, 9)]})
+    usual, unusual = history.data
+
+    assert usual.order_type_id is OrderType.LIMIT
+    assert usual.order_time_type_id is TimeType.GOOD_TILL_DAY
+    assert (unusual.order_type_id, unusual.order_time_type_id) == (13, 9)
+    assert unusual.size == unusual.current_traded_size == 0.5
+    assert unusual.total_traded_size == 0.5
+
+    # Whole sizes are still written as 2, not 2.0.
+    dumped = json.loads(history.model_dump_json())["data"]
+    assert [repr(row["size"]) for row in dumped] == ["2", "0.5"]
+    assert [row["order_type_id"] for row in dumped] == [0, 13]
+
+    transactions = TransactionsHistory.model_validate(
+        {"data": [{"id": 1, "quantity": 0.5}, {"id": 2, "quantity": -3}]}
+    )
+    assert [repr(item.quantity) for item in transactions.data] == ["0.5", "-3"]
+
+
+@pytest.mark.parametrize("data", [{}, {"cashMovements": None}])
+def test_overview_without_movements_is_an_empty_list(data):
+    assert AccountOverview.model_validate(data).cash_movements == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"totalPortfolio": {"lastUpdated": "not-an-int", "value": []}},
+        {"transactions": {"lastUpdated": True, "value": []}},
+        {"alerts": {"lastUpdated": 1.5, "value": []}},
+        {"portfolio": {"lastUpdated": True, "value": []}},
+    ],
+)
+def test_account_get_update_rejects_invalid_last_updated_as_validation_error(payload):
+    from degiro_connector.trading.models.account import UpdateOption, UpdateRequest
+
+    transport = Mock()
+    transport.request.return_value = _tr(payload)
+    client = TradingClient(
+        trading_session=TradingSession(session_id="SID", int_account=1),
+        _transport=transport,
+    )
+    with pytest.raises(DeGiroValidationError):
+        client.account.get_update([UpdateRequest(option=UpdateOption.PORTFOLIO)])
+
+
+def test_orders_check_rejects_blank_confirmation_id_and_accepts_checked_order():
+    from degiro_connector.trading.models.order import (
+        Action,
+        LimitOrder,
+        bind_checked_order,
+    )
+
+    order = LimitOrder(
+        buy_sell=Action.BUY,
+        product_id=1,
+        size=1,
+        price=10.0,
+        time_type=TimeType.GOOD_TILL_DAY,
+    )
+    transport = Mock()
+    transport.request.return_value = _tr({"data": {"confirmationId": "   "}})
+    client = TradingClient(
+        trading_session=TradingSession(session_id="SID", int_account=1),
+        _transport=transport,
+    )
+    with pytest.raises(DeGiroValidationError):
+        client.orders.check(order)
+
+    checked_first = bind_checked_order("C-1", order)
+    checked_second = bind_checked_order("C-2", checked_first)
+    assert checked_second.confirmation_id == "C-2"
+
+    transport.request.return_value = _tr({"data": {"confirmationId": "C-3"}})
+    res = client.orders.check(checked_first)
+    assert res.checked_order.confirmation_id == "C-3"
+
+
+def test_unit9_medium_model_and_service_hardening(mocker):
+    from pydantic import ValidationError
+
+    from degiro_connector.trading.models.account import Format, ReportRequest
+    from degiro_connector.trading.models.agenda import AgendaRequest, CalendarType
+    from degiro_connector.trading.models.company_logo import CompanyLogo
+    from degiro_connector.trading.models.order import HistoryItem
+    from degiro_connector.trading.models.securities_lending import (
+        SecuritiesLendingReportSnapshotItem,
+    )
+    from degiro_connector.trading.services.company import get_company_logo
+
+    now = datetime(2026, 1, 2, 10, 0, tzinfo=timezone.utc)
+    with pytest.raises(ValidationError):
+        AgendaRequest(
+            calendar_type=CalendarType.EARNINGS_CALENDAR,
+            start_date=now,
+            end_date=now,
+            limit=0,
+        )
+    with pytest.raises(ValidationError):
+        AgendaRequest(
+            calendar_type=CalendarType.EARNINGS_CALENDAR,
+            start_date=now,
+            end_date=now,
+            offset=-1,
+        )
+
+    transport = Mock()
+    client = TradingClient(
+        trading_session=TradingSession(session_id="SID", int_account=1),
+        _transport=transport,
+    )
+    with pytest.raises(ValueError, match="product_ids"):
+        client.products.get_info([])
+
+    transport.request.return_value = TransportResponse(
+        content=b"<html>err</html>",
+        headers={"content-type": "text/html; charset=utf-8"},
+        status_code=200,
+        response_datetime=now,
+        request_duration=timedelta(milliseconds=5),
+    )
+    with pytest.raises(DeGiroValidationError):
+        client.account.get_account_report(
+            ReportRequest(
+                country="FR",
+                lang="fr",
+                from_date=now.date(),
+                to_date=now.date(),
+                format=Format.PDF,
+            )
+        )
+
+    # ProductBatch uses TransportResponse.response_datetime
+    transport.request.return_value = TransportResponse(
+        content=b'{"offset": 0, "total": 0, "products": []}',
+        headers={},
+        status_code=200,
+        response_datetime=now,
+        request_duration=timedelta(milliseconds=5),
+    )
+    batch = client.products.search(LookupRequest(search_text="aapl", limit=1, offset=0))
+    assert batch.response_datetime == now
+
+    # Nullable price/stop_price on HistoryItem & ccy on lending snapshot item
+    item = HistoryItem.model_validate(
+        {
+            "buysell": "B",
+            "created": now,
+            "last": now,
+            "active": False,
+            "productId": 1,
+            "size": 1,
+            "currentTradedSize": 1,
+            "totalTradedSize": 1,
+            "orderTypeId": 1,
+            "orderTimeTypeId": 1,
+            "status": "CONFIRMED",
+            "type": "CREATE",
+        }
+    )
+    assert item.price is None and item.stop_price is None
+    snap_item = SecuritiesLendingReportSnapshotItem.model_validate(
+        {"accrual": 0.0, "accrualCcy": "EUR", "initialAccrual": 0.0}
+    )
+    assert snap_item.collateral_value_ccy is None
+
+    # Logo deterministic extensions, empty-body rejection, and redacted transport error
+    assert CompanyLogo(content=b"x", content_type="image/jpeg").extension == ".jpg"
+    assert CompanyLogo(content=b"x", content_type="image/webp").extension == ".webp"
+
+    sess = Mock(spec=requests.Session)
+    sess.headers = {}
+    empty_resp = _http_resp(200, b"")
+    empty_resp.headers["Content-Type"] = "image/png"
+    sess.get.return_value = empty_resp
+    with pytest.raises(DeGiroValidationError, match="empty"):
+        get_company_logo("US0378331005", http_session=sess)
+
+    req_obj = requests.Request("GET", "https://example.test/logo").prepare()
+    sess.get.side_effect = requests.ConnectionError("boom", request=req_obj)
+    with pytest.raises(DeGiroTransportError) as logo_err:
+        get_company_logo("US0378331005", http_session=sess)
+    assert logo_err.value.cause.request is None
+    assert logo_err.value.__context__ is None
+
+
+def test_get_company_logo_rejects_3xx_and_decodes_utf8_error_text():
+    sess = Mock(spec=requests.Session)
+    sess.headers = {}
+
+    redir = _http_resp(304, b"")
+    sess.get.return_value = redir
+    with pytest.raises(DeGiroHTTPError) as redir_exc:
+        get_company_logo("US0378331005", http_session=sess)
+    assert redir_exc.value.status_code == 304
+
+    utf8_err = _http_resp(200, b"caf\xc3\xa9")
+    utf8_err.headers["Content-Type"] = "text/plain"
+    sess.get.return_value = utf8_err
+    with pytest.raises(DeGiroValidationError) as ct_exc:
+        get_company_logo("US0378331005", http_session=sess)
+    assert ct_exc.value.raw_data == "café"
+
+
+def test_trading_transport_concurrent_cookie_jar_swap_is_safe():
+    import threading
+
+    from degiro_connector.trading.transport import TradingTransport
+
+    http_session = requests.Session()
+    http_session.cookies.set("JSESSIONID", "INIT", domain="trader.degiro.nl", path="/")
+    http_session.cookies.set("keep", "value", domain="other.example.com", path="/")
+    transport = TradingTransport(
+        TradingSession(session_id="S-0", int_account=7),
+        http_session=http_session,
+    )
+    errors: list[BaseException] = []
+
+    def swapper() -> None:
+        try:
+            for i in range(1, 200):
+                http_session.cookies.set(
+                    "JSESSIONID",
+                    f"OLD-{i}",
+                    domain="trader.degiro.nl",
+                    path="/",
+                )
+                transport.trading_session = TradingSession(
+                    session_id=f"S-{i}", int_account=7
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def mutator() -> None:
+        try:
+            for i in range(200):
+                http_session.cookies.set(
+                    "JSESSIONID",
+                    f"NEW-{i}",
+                    domain="trader.degiro.nl",
+                    path="/",
+                )
+                _ = list(http_session.cookies)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=swapper)
+    t2 = threading.Thread(target=mutator)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert errors == []
+    transport.trading_session = TradingSession(session_id="FINAL", int_account=7)
+    assert http_session.cookies.get("JSESSIONID", domain="trader.degiro.nl") is None
+    assert http_session.cookies.get("keep", domain="other.example.com") == "value"
+    http_session.close()
+
+
+def test_managed_client_external_http_session_reauths_on_401_without_closing():
+    creds = Credentials(username="alice", password="pw", int_account=7)
+    ext_http = Mock(spec=requests.Session)
+    ext_http.headers = {}
+    ext_http.cookies = requests.cookies.RequestsCookieJar()
+    ext_http.post.side_effect = [
+        _http_resp(200, json.dumps({"sessionId": "SID-EXT-1"}).encode()),
+        _http_resp(200, json.dumps({"sessionId": "SID-EXT-2"}).encode()),
+    ]
+    ext_http.request.side_effect = [
+        _http_resp(401, b"expired"),
+        _http_resp(200, b'{"data": {"ok": true}}'),
+    ]
+
+    with ManagedTradingClient.from_credentials(creds, http_session=ext_http) as client:
+        assert client.account.get_config() == {"ok": True}
+
+    assert ext_http.post.call_count == 2
+    assert (
+        ext_http.request.call_args_list[0].kwargs["headers"]["cookie"]
+        == "JSESSIONID=SID-EXT-1"
+    )
+    assert (
+        ext_http.request.call_args_list[1].kwargs["headers"]["cookie"]
+        == "JSESSIONID=SID-EXT-2"
+    )
+    ext_http.close.assert_not_called()
+
+
+def test_trading_request_response_and_service_id_boundaries():
+    from pydantic import ValidationError
+
+    from degiro_connector.trading.models.account import (
+        ReportRequest,
+        UpcomingPayments,
+        UpdateOption,
+        UpdateRequest,
+    )
+    from degiro_connector.trading.models.favorite import (
+        FavoriteBatch,
+        FavoriteName,
+        FavoritePosition,
+    )
+    from degiro_connector.trading.models.news import (
+        LatestNews,
+        LatestRequest,
+        NewsBatch,
+        NewsRequest,
+        TopNewsPreview,
+    )
+    from degiro_connector.trading.models.note import (
+        NoteAddRequest,
+        NoteBatch,
+        NoteEditRequest,
+    )
+    from degiro_connector.trading.models.order import bind_checked_order
+    from degiro_connector.trading.services.favorites import FavoritesService
+    from degiro_connector.trading.services.notes import NotesService
+    from degiro_connector.trading.services.products import ProductsService
+
+    upd = UpdateRequest.model_validate({"option": "portfolio", "lastUpdated": 5})
+    assert upd.option is UpdateOption.PORTFOLIO
+    assert upd.last_updated == 5
+
+    for bad_upd in (-1, True):
+        with pytest.raises(ValidationError):
+            UpdateRequest(option=UpdateOption.PORTFOLIO, last_updated=bad_upd)
+
+    with pytest.raises(ValidationError):
+        ReportRequest(
+            country="",
+            lang="en",
+            from_date=date(2026, 1, 1),
+            to_date=date(2026, 1, 2),
+        )
+    with pytest.raises(ValidationError):
+        ReportRequest(
+            country="NL",
+            lang="   ",
+            from_date=date(2026, 1, 1),
+            to_date=date(2026, 1, 2),
+        )
+
+    with pytest.raises(ValidationError):
+        FavoriteName(name="   ")
+    with pytest.raises(ValidationError):
+        FavoritePosition(position=-1, list_id=1)
+    with pytest.raises(ValidationError):
+        FavoritePosition(position=0, list_id=0)
+    with pytest.raises(ValidationError):
+        FavoritePosition(position=True, list_id=1)
+
+    with pytest.raises(ValidationError):
+        NoteAddRequest(product_id=0, text="x")
+    with pytest.raises(ValidationError):
+        NoteEditRequest(note_id=-1, text="x")
+
+    with pytest.raises(ValidationError):
+        NewsRequest(isin="  ", languages="en")
+    with pytest.raises(ValidationError):
+        LatestRequest(languages="  ", limit=5, offset=0)
+
+    with pytest.raises(TypeError, match="Unsupported order type"):
+        bind_checked_order("cid", object())  # type: ignore[arg-type]
+
+    transport = Mock()
+    fav = FavoritesService(transport)
+    notes = NotesService(transport)
+    prods = ProductsService(transport)
+    for bad_id in (0, -1, True):
+        with pytest.raises(ValueError):
+            fav.rename(bad_id, "list")
+        with pytest.raises(ValueError):
+            fav.delete(bad_id)
+        with pytest.raises(ValueError):
+            fav.add_product(1, bad_id)
+        with pytest.raises(ValueError):
+            fav.remove_product(bad_id, 1)
+        with pytest.raises(ValueError):
+            notes.delete(bad_id)
+        with pytest.raises(ValueError):
+            notes.get(bad_id)
+        with pytest.raises(ValueError):
+            prods.get_info([bad_id])
+    with pytest.raises(ValueError):
+        notes.get("   ")
+    transport.request.assert_not_called()
+
+    for model_cls, bad_payload in (
+        (NewsBatch, {"items": [], "offset": 0, "total": float("nan")}),
+        (TopNewsPreview, {"items": [], "offset": 0, "total": float("inf")}),
+        (LatestNews, {"items": [], "offset": 0, "total": float("nan")}),
+        (UpcomingPayments, {"data": [{"amount": float("nan")}]}),
+        (FavoriteBatch, {"data": [{"id": float("nan")}]}),
+        (NoteBatch, {"data": [{"id": float("nan")}]}),
+    ):
+        with pytest.raises(ValidationError):
+            model_cls.model_validate(bad_payload)
+
+
+def test_trading_mutation_survivor_edge_cases():
+    from degiro_connector.trading.models.account import AccountSnapshot
+    from degiro_connector.trading.models.news import PreviewRequest
+    from degiro_connector.trading.models.portfolio import Period
+    from degiro_connector.trading.services.news import NewsService
+    from degiro_connector.trading.services.securities_lending import (
+        SecuritiesLendingService,
+    )
+
+    # Period._missing_ aliases
+    assert Period("1M") is Period.ONE_MONTH
+    assert Period("3M") is Period.THREE_MONTHS
+    assert Period("1Y") is Period.ONE_YEAR
+    with pytest.raises(ValueError):
+        Period("UNKNOWN")
+
+    # AccountSnapshot historicalOrders & alerts sections
+    snap = AccountSnapshot.from_raw(
+        {
+            "historicalOrders": {"lastUpdated": "42", "value": []},
+            "alerts": {"lastUpdated": 5, "value": [{"id": "a1"}]},
+        }
+    )
+    assert snap.historical_orders is not None
+    assert snap.historical_orders.last_updated == 42
+    assert snap.alerts is not None
+    assert snap.alerts.items == [{"id": "a1"}]
+
+    # Logo octet-stream & missing Content-Type -> .bin
+    sess = Mock(spec=requests.Session)
+    sess.headers = {}
+    octet_resp = _http_resp(200, b"\x89PNG")
+    octet_resp.headers["Content-Type"] = "application/octet-stream"
+    sess.get.return_value = octet_resp
+    logo = get_company_logo("US0378331005", http_session=sess)
+    assert logo.extension == ".bin"
+
+    no_ct_resp = _http_resp(200, b"data")
+    no_ct_resp.headers.pop("Content-Type", None)
+    sess.get.return_value = no_ct_resp
+    assert get_company_logo("US0378331005", http_session=sess).extension == ".bin"
+
+    # SecuritiesLendingService date object & bad string
+    transport = Mock()
+    transport.request.return_value = _tr({"data": []})
+    sl = SecuritiesLendingService(transport)
+    sl.get_report_snapshot(date(2026, 1, 15))
+    assert transport.request.called
+    with pytest.raises(ValueError):
+        sl.get_report_snapshot("2026/01/15")
+
+    # NewsService.get_top_preview with request and product_list
+    transport.request.reset_mock()
+    transport.request.return_value = _tr(
+        {"data": {"offset": 0, "items": [], "total": 0}}
+    )
+    NewsService(transport).get_top_preview(
+        PreviewRequest(limit=5), product_list=[331868]
+    )
+    assert transport.request.call_args.kwargs["params"]["limit"] == 5
+    assert transport.request.call_args.kwargs["json_body"] == [331868]
+
+
+def test_managed_client_closes_its_session_if_it_cannot_be_built(mocker):
+    http = Mock(spec=requests.Session)
+    mocker.patch(
+        "degiro_connector.trading.managed_client.build_http_session", return_value=http
+    )
+    mocker.patch(
+        "degiro_connector.trading.client.authenticate",
+        return_value=TradingSession(session_id="S", int_account=1),
+    )
+    with pytest.raises(TypeError, match="Operation"):
+        ManagedTradingClient.from_credentials(
+            Credentials(username="alice", password="pw"),
+            allowed_operations=["orders.confirm"],  # type: ignore[list-item]
+        )
+    http.close.assert_called()

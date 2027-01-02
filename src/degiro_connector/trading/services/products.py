@@ -2,6 +2,7 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
+from degiro_connector.core.http import require_positive_int
 from degiro_connector.trading import urls
 from degiro_connector.trading.models.product import ProductInfo
 from degiro_connector.trading.models.product_search import (
@@ -53,7 +54,10 @@ class ProductsService:
         self._transport = transport
 
     def search(self, request: ProductRequest) -> ProductBatch:
-        url = URL_MATCHING.get(type(request))
+        url = next(
+            (url for cls, url in URL_MATCHING.items() if isinstance(request, cls)),
+            None,
+        )
         if url is None:
             raise TypeError(
                 f"Unsupported product search request type: {type(request).__name__}."
@@ -65,15 +69,22 @@ class ProductsService:
             auth=AuthMode.QUERY,
             params=request.to_payload(),
         )
-        return res.parse_model(ProductBatch)
+        return res.parse_model(ProductBatch).model_copy(
+            update={"response_datetime": res.response_datetime}
+        )
 
     def get_info(self, product_ids: list[int]) -> ProductInfo:
+        if not product_ids:
+            raise ValueError("product_ids must not be empty.")
+        validated_ids = [
+            require_positive_int(pid, name="product_id") for pid in product_ids
+        ]
         res = self._transport.request(
             method="POST",
             url=urls.PRODUCTS_INFO,
             operation=Operation.PRODUCTS_GET_INFO,
             auth=AuthMode.QUERY,
-            json_body=product_ids,
+            json_body=validated_ids,
         )
         return res.parse_model(ProductInfo)
 

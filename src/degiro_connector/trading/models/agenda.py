@@ -2,9 +2,14 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_serializer, model_validator
+from pydantic import Field, field_serializer, model_validator
 
-from degiro_connector.core.models.base import DeGiroModel
+from degiro_connector.core.models.base import (
+    DeGiroModel,
+    DeGiroRequest,
+    NonNegativeInt,
+    PositiveInt,
+)
 
 
 class CalendarType(str, Enum):
@@ -16,14 +21,14 @@ class CalendarType(str, Enum):
     SPLIT_CALENDAR = "SplitCalendar"
 
 
-class AgendaRequest(DeGiroModel):
+class AgendaRequest(DeGiroRequest):
     calendar_type: CalendarType
     classifications: str | None = Field(default=None)
     company_name: str | None = Field(default=None)
     countries: str | None = Field(default=None)
     end_date: datetime
-    limit: int = Field(default=25)
-    offset: int = Field(default=0)
+    limit: PositiveInt = Field(default=25)
+    offset: NonNegativeInt = Field(default=0)
     sort_column: str | None = Field(default="date")
     sort_type: str | None = Field(default="asc")
     start_date: datetime
@@ -55,7 +60,7 @@ class AgendaRequest(DeGiroModel):
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class Agenda(BaseModel):
+class Agenda(DeGiroModel):
     items: list[dict[str, Any]]
     offset: int
     total: int
